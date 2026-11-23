@@ -263,7 +263,8 @@ def resolve_app_spec(exe_path: str) -> AppSpec:
     # 3. Dynamic runtime detection
     runtime = detect_runtime_from_binary(exe_path)
     if runtime in (RuntimeType.CHROMIUM, RuntimeType.ELECTRON):
-        return AppSpec(name=base_name, runtime=runtime, debug_protocol="cdp", supports_cdp=True)
+        # Default to AT-SPI universal inspection; no remote-debugging-port or anti-debug triggers
+        return AppSpec(name=base_name, runtime=runtime, debug_protocol="atspi", supports_cdp=False)
     elif runtime == RuntimeType.TAURI_WEBKIT:
         return AppSpec(name=base_name, runtime=runtime, debug_protocol="webkit")
     else:
@@ -385,9 +386,6 @@ def prepare_command(
                 "--no-first-run",
                 "--no-default-browser-check",
             ])
-
-        if needs_no_sandbox(cmd[0]):
-            flags.append("--no-sandbox")
 
         flags.extend(app_spec.default_flags)
 

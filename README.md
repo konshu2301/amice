@@ -24,7 +24,7 @@ A clean, sandbox-safe agent-desktop runtime environment with complete layout and
 ```
 amice-v0.0.1/
 ├── README.md
-├── core/             # Process management & sandboxed execution
+├── window/             # Process management & sandboxed execution
 │   ├── display.py    # Wayland nested compositor lifecycle
 │   └── launcher.py   # Secure app launching & argument normalizer
 ├── inspector/        # Layout & button extraction engine

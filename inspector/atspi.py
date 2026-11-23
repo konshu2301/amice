@@ -1,0 +1,295 @@
+"""
+inspector.atspi - Linux Accessibility (AT-SPI2) UI Inspector for amice.
+
+Provides universal UI element detection, coordinate extraction, and hierarchy
+inspection across native Linux, GTK, Qt, and Electron applications (including
+applications that restrict or disable Chrome DevTools Protocol, such as Claude Desktop).
+"""
+
+import json
+import os
+from typing import Any, Dict, List, Optional
+
+try:
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+    HAS_ATSPI = True
+except (ImportError, ValueError):
+    HAS_ATSPI = False
+
+
+# Roles considered interactive or content-bearing
+INTERACTIVE_ROLES = {
+    "button",
+    "push button",
+    "toggle button",
+    "radio button",
+    "check box",
+    "entry",
+    "password text",
+    "text",
+    "paragraph",
+    "heading",
+    "link",
+    "menu item",
+    "check menu item",
+    "radio menu item",
+    "combo box",
+    "list item",
+    "page tab",
+    "slider",
+    "spin button",
+    "scroll bar",
+    "tree table",
+    "table cell",
+    "static",
+    "label",
+    "document web",
+    "dialog",
+    "alert",
+}
+
+
+class AtspiInspector:
+    """
+    Connects to the system AT-SPI bus and inspects UI elements across all
+    running applications.
+    """
+
+    def __init__(self, bus_address: Optional[str] = None):
+        if not HAS_ATSPI:
+            raise RuntimeError(
+                "AT-SPI2 library is not available. Ensure 'python3-gi' and "
+                "'gir1.2-atspi-2.0' are installed on the system."
+            )
+
+        # 1. Check if amice display bus is running and connect to it if not set
+        if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+            try:
+                from window.display import status
+                st = status()
+                if st.get("running") and st.get("bus", {}).get("address"):
+                    os.environ["DBUS_SESSION_BUS_ADDRESS"] = st["bus"]["address"]
+            except Exception:
+                pass
+
+        # 2. Ensure AT_SPI_BUS_ADDRESS is configured
+        if bus_address:
+            os.environ["AT_SPI_BUS_ADDRESS"] = bus_address
+        elif not os.environ.get("AT_SPI_BUS_ADDRESS"):
+            uid = os.getuid()
+            default_sock = f"/run/user/{uid}/at-spi/bus_0"
+            if os.path.exists(default_sock):
+                os.environ["AT_SPI_BUS_ADDRESS"] = f"unix:path={default_sock}"
+
+        Atspi.init()
+
+    def get_desktop(self, index: int = 0) -> Any:
+        return Atspi.get_desktop(index)
+
+    def list_applications(self) -> List[Dict[str, Any]]:
+        """Return a list of all accessible applications registered on the bus."""
+        desktop = self.get_desktop()
+        apps = []
+        count = desktop.get_child_count()
+        for i in range(count):
+            child = desktop.get_child_at_index(i)
+            name = child.get_name() or ""
+            role = child.get_role_name() or ""
+            child_count = child.get_child_count()
+            apps.append({
+                "index": i,
+                "name": name,
+                "role": role,
+                "windows": child_count,
+            })
+        return apps
+
+    def find_application(self, name_pattern: str) -> Optional[Any]:
+        """Find an application by name substring (case-insensitive)."""
+        desktop = self.get_desktop()
+        pattern = name_pattern.lower()
+        count = desktop.get_child_count()
+        for i in range(count):
+            child = desktop.get_child_at_index(i)
+            name = (child.get_name() or "").lower()
+            if pattern in name:
+                return child
+        return None
+
+    def get_active_window(self, app_name: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Find the primary active/focused window for an application or the desktop."""
+        app = self.find_application(app_name) if app_name else None
+        if not app:
+            # Fall back to first application with windows
+            desktop = self.get_desktop()
+            for i in range(desktop.get_child_count()):
+                child = desktop.get_child_at_index(i)
+                if child.get_child_count() > 0:
+                    app = child
+                    break
+
+        if not app or app.get_child_count() == 0:
+            return None
+
+        for i in range(app.get_child_count()):
+            win = app.get_child_at_index(i)
+            rect = self._get_bbox(win)
+            if rect["w"] > 0 and rect["h"] > 0:
+                return {
+                    "app_name": app.get_name(),
+                    "window_name": win.get_name(),
+                    "window_index": i,
+                    "bbox": [rect["x"], rect["y"], rect["w"], rect["h"]],
+                    "node": win,
+                }
+        return None
+
+    @staticmethod
+    def _get_bbox(node: Any) -> Dict[str, int]:
+        try:
+            rect = node.get_extents(Atspi.CoordType.SCREEN)
+            return {"x": rect.x, "y": rect.y, "w": rect.width, "h": rect.height}
+        except Exception:
+            return {"x": 0, "y": 0, "w": 0, "h": 0}
+
+    @staticmethod
+    def _get_states(node: Any) -> List[str]:
+        states = []
+        try:
+            st = node.get_state_set()
+            if st.contains(Atspi.StateType.VISIBLE):
+                states.append("VISIBLE")
+            if st.contains(Atspi.StateType.SHOWING):
+                states.append("SHOWING")
+            if st.contains(Atspi.StateType.FOCUSED):
+                states.append("FOCUSED")
+            if st.contains(Atspi.StateType.FOCUSABLE):
+                states.append("FOCUSABLE")
+            if st.contains(Atspi.StateType.CHECKED):
+                states.append("CHECKED")
+            if st.contains(Atspi.StateType.EDITABLE):
+                states.append("EDITABLE")
+            if st.contains(Atspi.StateType.ENABLED):
+                states.append("ENABLED")
+            if st.contains(Atspi.StateType.SENSITIVE):
+                states.append("SENSITIVE")
+        except Exception:
+            pass
+        return states
+
+    def dump_ui_tree(
+        self,
+        app_name: Optional[str] = None,
+        interactive_only: bool = True,
+        max_depth: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """
+        Recursively traverse the accessibility tree and extract UI elements
+        with exact screen bounding boxes, roles, names, and centers.
+        """
+        app = self.find_application(app_name) if app_name else None
+        if not app:
+            desktop = self.get_desktop()
+            if desktop.get_child_count() == 0:
+                return []
+            app = desktop.get_child_at_index(0)
+
+        results: List[Dict[str, Any]] = []
+        element_id = 0
+
+        def walk(node: Any, depth: int):
+            nonlocal element_id
+            if depth > max_depth:
+                return
+
+            name = (node.get_name() or "").strip()
+            role = (node.get_role_name() or "").strip().lower()
+            desc = (node.get_description() or "").strip()
+            bbox = self._get_bbox(node)
+            states = self._get_states(node)
+
+            is_candidate = (
+                (role in INTERACTIVE_ROLES or bool(name))
+                if interactive_only
+                else True
+            )
+
+            # Accept elements that have visible dimensions
+            if is_candidate and bbox["w"] > 0 and bbox["h"] > 0:
+                cx = bbox["x"] + bbox["w"] // 2
+                cy = bbox["y"] + bbox["h"] // 2
+                results.append({
+                    "id": element_id,
+                    "name": name,
+                    "role": role,
+                    "description": desc,
+                    "bbox": [bbox["x"], bbox["y"], bbox["w"], bbox["h"]],
+                    "center": [cx, cy],
+                    "states": states,
+                    "depth": depth,
+                })
+                element_id += 1
+
+            for i in range(node.get_child_count()):
+                try:
+                    child = node.get_child_at_index(i)
+                    if child:
+                        walk(child, depth + 1)
+                except Exception:
+                    continue
+
+        # Traverse all windows in the application
+        for i in range(app.get_child_count()):
+            win = app.get_child_at_index(i)
+            walk(win, depth=0)
+
+        return results
+
+    def find_elements(
+        self,
+        query: str,
+        role: Optional[str] = None,
+        app_name: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Find all elements matching a text query and/or role filter."""
+        elements = self.dump_ui_tree(app_name=app_name, interactive_only=True)
+        q = query.lower().strip()
+        matches = []
+        for el in elements:
+            name = el["name"].lower()
+            desc = el["description"].lower()
+            el_role = el["role"].lower()
+
+            if role and role.lower() not in el_role:
+                continue
+
+            if q in name or q in desc:
+                matches.append(el)
+
+        return matches
+
+    def find_element(
+        self,
+        query: str,
+        role: Optional[str] = None,
+        app_name: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return the best matching element for a query."""
+        matches = self.find_elements(query, role=role, app_name=app_name)
+        return matches[0] if matches else None
+
+
+if __name__ == "__main__":
+    import sys
+
+    inspector = AtspiInspector()
+    apps = inspector.list_applications()
+    print("Accessible Applications:", json.dumps(apps, indent=2))
+
+    target = sys.argv[1] if len(sys.argv) > 1 else None
+    tree = inspector.dump_ui_tree(app_name=target)
+    print(f"\nDiscovered {len(tree)} elements for target '{target}':")
+    for item in tree[:40]:
+        print(f"  [{item['role']}] \"{item['name'][:40]}\" @ {item['center']} bbox={item['bbox']}")

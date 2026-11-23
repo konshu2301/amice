@@ -18,21 +18,107 @@ except ImportError:
 
 EXTRACT_ELEMENTS_JS = """
 (() => {
+    function getAccName(el) {
+        if (!el) return '';
+        
+        // 1. aria-labelledby
+        const labelledby = el.getAttribute('aria-labelledby');
+        if (labelledby) {
+            const parts = labelledby.split(/\\s+/).map(id => {
+                const target = document.getElementById(id);
+                return target ? (target.innerText || target.textContent || '').trim() : '';
+            }).filter(Boolean);
+            if (parts.length > 0) return parts.join(' ');
+        }
+
+        // 2. aria-label
+        const ariaLabel = el.getAttribute('aria-label');
+        if (ariaLabel && ariaLabel.trim()) return ariaLabel.trim();
+
+        // 3. Form input value, placeholder, or associated label
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'input' || tag === 'textarea') {
+            const type = (el.getAttribute('type') || '').toLowerCase();
+            if (['button', 'submit', 'reset'].includes(type) && el.value && el.value.trim()) {
+                return el.value.trim();
+            }
+            const placeholder = el.getAttribute('placeholder');
+            if (placeholder && placeholder.trim()) return placeholder.trim();
+            if (el.value && el.value.trim()) return el.value.trim();
+            if (el.labels && el.labels.length > 0) {
+                const lbl = (el.labels[0].innerText || el.labels[0].textContent || '').trim();
+                if (lbl) return lbl;
+            }
+        }
+        if (tag === 'img') {
+            const alt = el.getAttribute('alt');
+            if (alt && alt.trim()) return alt.trim();
+        }
+
+        // 4. title attribute
+        const title = el.getAttribute('title');
+        if (title && title.trim()) return title.trim();
+
+        // 5. innerText (visible rendered text)
+        const inner = (el.innerText || '').trim();
+        if (inner) return inner;
+
+        // 6. Child elements with accessible text (icons with <title>, <img alt>, or child [aria-label])
+        const childWithAria = el.querySelector('[aria-label]');
+        if (childWithAria) {
+            const val = (childWithAria.getAttribute('aria-label') || '').trim();
+            if (val) return val;
+        }
+        const childImg = el.querySelector('img[alt]');
+        if (childImg) {
+            const val = (childImg.getAttribute('alt') || '').trim();
+            if (val) return val;
+        }
+        const svgTitle = el.querySelector('svg title');
+        if (svgTitle) {
+            const val = (svgTitle.textContent || '').trim();
+            if (val) return val;
+        }
+
+        // 7. textContent fallback
+        const textContent = (el.textContent || '').trim();
+        if (textContent) return textContent;
+
+        // 8. Parent fallback (e.g. decorative button/icon inside <summary> or <label>)
+        const parentSummary = el.closest('summary');
+        if (parentSummary && parentSummary !== el) {
+            const st = (parentSummary.getAttribute('title') || parentSummary.innerText || parentSummary.textContent || '').trim();
+            if (st) return st;
+        }
+        const parentLabel = el.closest('label');
+        if (parentLabel && parentLabel !== el) {
+            const lt = (parentLabel.innerText || parentLabel.textContent || '').trim();
+            if (lt) return lt;
+        }
+
+        return '';
+    }
+
     const results = [];
     const elements = document.querySelectorAll('*');
     let id = 0;
     for (const el of elements) {
+        const tag = el.tagName.toLowerCase();
+        
+        // Filter pure SVG sub-geometry and inline SVGs wrapped in interactive parents
+        if (['path', 'g', 'polygon', 'polyline', 'circle', 'rect', 'line', 'use'].includes(tag)) continue;
+        if (tag === 'svg' && (el.closest('button') || el.closest('a') || el.closest('summary'))) continue;
+
         const rect = el.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) continue;
-        
+
         // Check visibility
         const style = window.getComputedStyle(el);
         if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
 
-        const tag = el.tagName.toLowerCase();
         const role = el.getAttribute('role') || tag;
-        const text = (el.innerText || el.textContent || el.getAttribute('placeholder') || el.getAttribute('aria-label') || el.value || '').trim();
-        
+        const text = getAccName(el);
+
         const isInteractive = (
             ['a', 'button', 'input', 'textarea', 'select', 'summary'].includes(tag) ||
             Boolean(el.getAttribute('role')) ||
@@ -41,7 +127,7 @@ EXTRACT_ELEMENTS_JS = """
             style.cursor === 'pointer'
         );
 
-        if (isInteractive || (text && text.length > 0 && text.length < 80)) {
+        if (isInteractive || (text && text.length > 0 && text.length < 120)) {
             const x = Math.round(rect.left);
             const y = Math.round(rect.top);
             const w = Math.round(rect.width);
@@ -50,7 +136,7 @@ EXTRACT_ELEMENTS_JS = """
                 id: id++,
                 tag: tag,
                 role: role,
-                name: text.slice(0, 80),
+                name: text.slice(0, 120),
                 bbox: [x, y, w, h],
                 center: [Math.round(x + w / 2), Math.round(y + h / 2)]
             });
@@ -139,8 +225,11 @@ class CdpInspector:
         for el in elements:
             name = (el.get("name") or "").lower()
             el_role = (el.get("role") or "").lower()
-            if role and role.lower() not in el_role:
-                continue
+            el_tag = (el.get("tag") or "").lower()
+            if role:
+                r_lower = role.lower()
+                if r_lower not in el_role and r_lower != el_tag:
+                    continue
             if q in name:
                 matches.append(el)
         return matches

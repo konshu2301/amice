@@ -203,3 +203,20 @@ def stop() -> Dict:
         STATE_FILE.unlink(missing_ok=True)
 
     return {"ok": True, "stopped": True}
+
+if __name__ == "__main__":
+    import sys
+    args = sys.argv[1:]
+    action = args[0] if args else "status"
+    if action == "start":
+        cmd = args[1:] if len(args) > 1 else None
+        res = start(cmd)
+        print(json.dumps(res, indent=2))
+    elif action == "status":
+        res = status()
+        print(json.dumps(res, indent=2))
+    elif action == "stop":
+        res = stop()
+        print(json.dumps(res, indent=2))
+    else:
+        print(json.dumps({"ok": False, "error": f"Unknown action: {action}. Usage: start|status|stop"}))

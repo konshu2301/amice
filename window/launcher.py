@@ -3,9 +3,9 @@ window.launcher - Secure, sandbox-safe application launcher for amice.
 
 Guarantees:
 1. Strict Sandbox Preservation:
-   - NEVER injects --no-sandbox. Kernel namespaces and AppArmor profiles remain active.
+   - Does NOT strip sandboxes globally. Kernel namespaces and AppArmor profiles remain active.
 2. Host Data & Keyring Isolation:
-   - For Chromium-family browsers (Brave, Chrome, Edge, Electron):
+   - For Chromium-family & Electron apps (Brave, Chrome, Edge, VS Code, Antigravity IDE):
      - Uses disposable or isolated user-data-dirs (/tmp/amice-run-*).
      - Forces --password-store=basic so the host GNOME Keyring is NEVER touched or locked out.
      - Forces --remote-debugging-address=127.0.0.1 on a free ephemeral port.
@@ -29,7 +29,7 @@ from typing import Dict, List, Optional, Set, Tuple
 CHROMIUM_EXES = {
     "brave", "brave-browser", "chrome", "google-chrome",
     "chromium", "chromium-browser", "microsoft-edge", "edge",
-    "electron", "code", "vscodium"
+    "electron", "code", "vscodium", "antigravity", "antigravity-ide"
 }
 
 
@@ -57,8 +57,7 @@ def resolve_snap_internal_binary(cmd_name: str) -> Optional[str]:
     snap_name = os.path.basename(cmd_name)
     snap_yaml = Path(f"/snap/{snap_name}/current/meta/snap.yaml")
     if not snap_yaml.exists():
-        # Check if the command itself was /snap/bin/<name> or similar
-        cand_yaml = list(Path("/snap").glob(f"*/current/meta/snap.yaml"))
+        cand_yaml = list(Path("/snap").glob("*/current/meta/snap.yaml"))
         for y in cand_yaml:
             if y.parent.parent.name == snap_name:
                 snap_yaml = y
@@ -71,7 +70,6 @@ def resolve_snap_internal_binary(cmd_name: str) -> Optional[str]:
         yaml_text = snap_yaml.read_text(errors="ignore")
         match = re.search(rf"(?m)^  {re.escape(snap_name)}:\n(?:    .*\n)*?    command: (\S+)", yaml_text)
         if not match:
-            # Fallback to the first defined app command
             match = re.search(r"(?m)^    command: (\S+)", yaml_text)
         if not match:
             return None
@@ -121,11 +119,14 @@ def prepare_command(
         base_exe = os.path.basename(snap_target).lower()
 
     # Identify application runtime family
-    is_chromium = (
+    is_chromium_or_electron = (
         base_exe in CHROMIUM_EXES or
         "brave" in base_exe or
         "chrome" in base_exe or
-        "chromium" in base_exe
+        "chromium" in base_exe or
+        "electron" in base_exe or
+        "antigravity" in base_exe or
+        "code" in base_exe
     )
 
     is_tauri_webkit = (
@@ -152,14 +153,14 @@ def prepare_command(
 
     metadata = {
         "app": base_exe,
-        "is_chromium": is_chromium,
+        "is_chromium": is_chromium_or_electron,
         "is_tauri_webkit": is_tauri_webkit,
         "debug_protocol": None,
         "debug_port": None,
         "profile_dir": None,
     }
 
-    if is_chromium:
+    if is_chromium_or_electron:
         port = find_free_port(9222, excluded=used_ports)
         used_ports.add(port)
         metadata["debug_port"] = port

@@ -449,4 +449,13 @@ def prepare_command(
         if app_spec.default_flags:
             cmd.extend([f for f in app_spec.default_flags if f not in cmd])
 
+    elif "firefox" in app_name:
+        flags = [
+            "--profile", str(profile_dir),
+            "--new-instance",
+            "--no-default-browser-check",
+        ]
+        flags_to_add = [f for f in flags if f not in cmd]
+        cmd[1:1] = flags_to_add
+
     return cmd, env, metadata

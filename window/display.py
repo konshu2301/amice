@@ -155,8 +155,11 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
     is_snap = bool(resolve_snap_internal_binary(default_cmd[0]))
     if not is_snap:
         cage_env["DBUS_SESSION_BUS_ADDRESS"] = bus["address"]
-    if a11y_info.get("address"):
-        cage_env["AT_SPI_BUS_ADDRESS"] = a11y_info["address"]
+        if a11y_info.get("address"):
+            cage_env["AT_SPI_BUS_ADDRESS"] = a11y_info["address"]
+    else:
+        # Snap apps are confined by AppArmor and must route accessibility to the host user AT-SPI bus
+        cage_env["AT_SPI_BUS_ADDRESS"] = f"unix:path=/run/user/{os.getuid()}/at-spi/bus_0"
     cage_env.pop("DISPLAY", None)
 
     cage_log = open(LOGS_DIR / "cage.out", "ab")

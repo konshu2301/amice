@@ -99,16 +99,24 @@ def display_stop() -> Dict[str, Any]:
     return display.stop()
 
 
-def display_elements(app: str = "", query: str = "", limit: int = 60) -> Dict[str, Any]:
+def display_elements(
+    app: str = "",
+    query: str = "",
+    limit: int = 60,
+    in_viewport_only: bool = False,
+) -> Dict[str, Any]:
     """
     Inspect and list interactive UI elements from the active application.
-    Returns names, roles, center coordinates, and bounding boxes.
+    Returns names, roles, center coordinates, bounding boxes, and viewport visibility.
     """
     inspector = _get_inspector()
     if query.strip():
         items = inspector.find_elements(query, app_name=app if app else None)
     else:
         items = inspector.inspect_elements(app_name=app if app else None)
+
+    if in_viewport_only:
+        items = [it for it in items if it.get("in_viewport", True)]
 
     return {
         "ok": True,

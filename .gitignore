@@ -4,10 +4,7 @@ __pycache__/
 *$py.class
 
 # Agent runtime sessions and persistent storage (ignored from git for privacy & security)
-storage/sessions/
-storage/profiles/
-storage/keyrings/
-storage/logs/
+storage/
 *.keyring
 *.keystore
 

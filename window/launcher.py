@@ -39,7 +39,8 @@ KEYRINGS_DIR = STORAGE_DIR / "keyrings"
 CHROMIUM_EXES = {
     "brave", "brave-browser", "chrome", "google-chrome",
     "chromium", "chromium-browser", "microsoft-edge", "edge",
-    "electron", "code", "vscodium", "antigravity", "antigravity-ide"
+    "electron", "code", "vscodium", "antigravity", "antigravity-ide",
+    "claude", "claude-desktop"
 }
 
 
@@ -156,7 +157,8 @@ def prepare_command(
         "chromium" in base_exe or
         "electron" in base_exe or
         "antigravity" in base_exe or
-        "code" in base_exe
+        "code" in base_exe or
+        "claude" in base_exe
     )
 
     is_tauri_webkit = (
@@ -168,6 +170,20 @@ def prepare_command(
     app_profile_name = f"{base_exe}-{session_id}" if session_id else base_exe
     profile_dir = PROFILES_DIR / app_profile_name
     profile_dir.mkdir(parents=True, exist_ok=True)
+
+    # Clean up stale Singleton lock files from previous runs
+    for lock_path in profile_dir.glob("**/Singleton*"):
+        try:
+            lock_path.unlink()
+        except OSError:
+            pass
+
+    # For specialized electron apps like Claude Desktop, config and userData align at config/Claude
+    if "claude" in base_exe:
+        user_data_path = profile_dir / "config" / "Claude"
+        user_data_path.mkdir(parents=True, exist_ok=True)
+    else:
+        user_data_path = profile_dir
 
     # Base sandboxed environment
     env = {
@@ -201,23 +217,35 @@ def prepare_command(
     }
 
     if is_chromium_or_electron:
-        port = find_free_port(9222, excluded=used_ports)
-        used_ports.add(port)
-        metadata["debug_port"] = port
-        metadata["debug_protocol"] = "cdp"
+        if "claude" in base_exe:
+            metadata["debug_protocol"] = "atspi"
+            metadata["debug_port"] = None
+            chromium_args = [
+                f"--user-data-dir={user_data_path}",
+                "--password-store=gnome-libsecret",
+                "--force-renderer-accessibility",
+                "--ozone-platform=wayland",
+                "--enable-features=UseOzonePlatform,WaylandWindowDecorations",
+            ]
+        else:
+            port = find_free_port(9222, excluded=used_ports)
+            used_ports.add(port)
+            metadata["debug_port"] = port
+            metadata["debug_protocol"] = "cdp"
 
-        chromium_args = [
-            f"--remote-debugging-port={port}",
-            "--remote-debugging-address=127.0.0.1",
-            f"--user-data-dir={profile_dir}",
-            # Use the isolated in-project agent keyring
-            "--password-store=gnome-libsecret",
-            # Enable DOM accessibility tree
-            "--force-renderer-accessibility",
-            "--ozone-platform=wayland",
-            "--no-first-run",
-            "--no-default-browser-check",
-        ]
+            chromium_args = [
+                f"--remote-debugging-port={port}",
+                "--remote-debugging-address=127.0.0.1",
+                f"--user-data-dir={user_data_path}",
+                # Use the isolated in-project agent keyring
+                "--password-store=gnome-libsecret",
+                # Enable DOM accessibility tree
+                "--force-renderer-accessibility",
+                "--ozone-platform=wayland",
+                "--enable-features=UseOzonePlatform,WaylandWindowDecorations",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ]
 
         if needs_no_sandbox(cmd[0]):
             chromium_args.append("--no-sandbox")

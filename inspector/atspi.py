@@ -150,6 +150,11 @@ class AtspiInspector:
     def _get_bbox(node: Any) -> Dict[str, int]:
         try:
             rect = node.get_extents(Atspi.CoordType.SCREEN)
+            # On Wayland with GTK4/Libadwaita, SCREEN extents can return (0, 0) while WINDOW gives exact position
+            if rect.x == 0 and rect.y == 0:
+                win_rect = node.get_extents(Atspi.CoordType.WINDOW)
+                if win_rect.x != 0 or win_rect.y != 0:
+                    rect = win_rect
             return {"x": rect.x, "y": rect.y, "w": rect.width, "h": rect.height}
         except Exception:
             return {"x": 0, "y": 0, "w": 0, "h": 0}
@@ -205,6 +210,15 @@ class AtspiInspector:
                 return
 
             name = (node.get_name() or "").strip()
+            # If name is empty, try reading text content from Atspi.Text interface
+            if not name:
+                try:
+                    txt = node.get_text_iface()
+                    if txt:
+                        name = Atspi.Text.get_text(txt, 0, -1).strip()
+                except Exception:
+                    pass
+
             role = (node.get_role_name() or "").strip().lower()
             desc = (node.get_description() or "").strip()
             bbox = self._get_bbox(node)

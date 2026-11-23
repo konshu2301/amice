@@ -96,12 +96,34 @@ EXTRACT_ELEMENTS_JS = """
             if (lt) return lt;
         }
 
+        // 9. Hyperlink context fallback (e.g. image thumbnails inside search result cards or logo links)
+        if (tag === 'a') {
+            const card = el.closest('.snippet, [data-type], .video-card, article, section, .infobox');
+            if (card) {
+                const heading = card.querySelector('h1, h2, h3, h4, .title');
+                if (heading && heading.innerText.trim()) {
+                    return heading.innerText.trim() + ' (Thumbnail)';
+                }
+            }
+            if (el.href) {
+                try {
+                    const u = new URL(el.href);
+                    if (u.pathname === '/' || (el.className && el.className.includes('logo'))) {
+                        return 'Logo';
+                    }
+                } catch(e) {}
+            }
+        }
+
         return '';
     }
 
     const results = [];
     const elements = document.querySelectorAll('*');
     let id = 0;
+    const vh = window.innerHeight || document.documentElement.clientHeight;
+    const vw = window.innerWidth || document.documentElement.clientWidth;
+
     for (const el of elements) {
         const tag = el.tagName.toLowerCase();
         
@@ -116,8 +138,15 @@ EXTRACT_ELEMENTS_JS = """
         const style = window.getComputedStyle(el);
         if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
 
-        const role = el.getAttribute('role') || tag;
         const text = getAccName(el);
+
+        // Skip anonymous styling wrappers inside interactive parents
+        const interactiveAncestor = el.closest('button, a, summary');
+        if (interactiveAncestor && interactiveAncestor !== el) {
+            if (!el.getAttribute('role') && !text) continue;
+        }
+
+        const role = el.getAttribute('role') || tag;
 
         const isInteractive = (
             ['a', 'button', 'input', 'textarea', 'select', 'summary'].includes(tag) ||
@@ -132,13 +161,15 @@ EXTRACT_ELEMENTS_JS = """
             const y = Math.round(rect.top);
             const w = Math.round(rect.width);
             const h = Math.round(rect.height);
+            const inViewport = (rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw);
             results.push({
                 id: id++,
                 tag: tag,
                 role: role,
                 name: text.slice(0, 120),
                 bbox: [x, y, w, h],
-                center: [Math.round(x + w / 2), Math.round(y + h / 2)]
+                center: [Math.round(x + w / 2), Math.round(y + h / 2)],
+                in_viewport: inViewport
             });
         }
     }
@@ -218,21 +249,64 @@ class CdpInspector:
         return data if isinstance(data, list) else []
 
     def find_elements(self, query: str, role: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Find DOM elements matching query text and/or role."""
+        """Find DOM elements matching query text and/or role, ranked by specificity and control priority."""
         elements = self.dump_ui_tree()
         q = query.lower().strip()
-        matches = []
+        
+        primary_tags = {"button", "a", "input", "textarea", "select", "summary"}
+        primary_roles = {"button", "link", "tab", "menuitem", "checkbox", "radio", "textbox", "searchbox"}
+        container_tags = {"header", "section", "nav", "form", "footer", "ul", "ol", "div", "body", "main"}
+
+        scored = []
         for el in elements:
             name = (el.get("name") or "").lower()
             el_role = (el.get("role") or "").lower()
             el_tag = (el.get("tag") or "").lower()
+
             if role:
                 r_lower = role.lower()
                 if r_lower not in el_role and r_lower != el_tag:
                     continue
-            if q in name:
-                matches.append(el)
-        return matches
+
+            if q and q not in name:
+                continue
+
+            score = 0
+            if q:
+                # Exact name match gets highest priority
+                if name == q:
+                    score += 100
+                elif name.startswith(q):
+                    score += 40
+
+                # Penality for long text blobs when searching short queries
+                diff = max(0, len(name) - len(q))
+                score -= min(30, diff // 2)
+
+            # Control type priority: primary clickable controls rank above generic containers
+            if el_tag in primary_tags or el_role in primary_roles:
+                score += 50
+            elif el_tag in ("div", "span") and (el_role in primary_roles or el.get("role")):
+                score += 30
+            elif el_tag in container_tags:
+                score -= 30
+
+            # Favor currently visible on-screen elements
+            if el.get("in_viewport"):
+                score += 20
+
+            # Favor compact clickable bounding boxes over page-wide banners
+            w, h = el.get("bbox", [0, 0, 0, 0])[2], el.get("bbox", [0, 0, 0, 0])[3]
+            if w > 0 and h > 0:
+                if w * h < 40000:
+                    score += 10
+                elif w * h > 200000:
+                    score -= 20
+
+            scored.append((score, el))
+
+        scored.sort(key=lambda x: -x[0])
+        return [el for score, el in scored]
 
     def find_element(self, query: str, role: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Return the best matching DOM element."""

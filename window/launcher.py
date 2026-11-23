@@ -43,6 +43,8 @@ KEYRINGS_DIR = STORAGE_DIR / "keyrings"
 class RuntimeType(str, Enum):
     CHROMIUM = "chromium"
     ELECTRON = "electron"
+    QT = "qt"
+    GTK = "gtk"
     TAURI_WEBKIT = "tauri_webkit"
     GENERIC = "generic"
 
@@ -186,31 +188,61 @@ def resolve_snap_internal_binary(cmd_name: str) -> Optional[str]:
 def detect_runtime_from_binary(exe_path: str) -> RuntimeType:
     """Dynamically inspect an executable file to determine its runtime family."""
     try:
-        p = shutil.which(exe_path) or exe_path
+        snap_tgt = resolve_snap_internal_binary(exe_path)
+        p = snap_tgt or shutil.which(exe_path) or exe_path
         path = Path(p).resolve()
 
-        # Unwrap shell wrapper scripts (e.g. in ~/.local/bin/ or /usr/bin/)
-        try:
-            with open(path, "r", errors="ignore") as f:
-                first = f.readline()
-                if first.startswith("#!"):
-                    for line in f:
-                        if "exec " in line:
-                            parts = line.split("exec ")[1].strip().split()
-                            if parts:
-                                cand = parts[0].strip("\"'")
-                                if Path(cand).exists():
-                                    path = Path(cand).resolve()
-                                    break
-        except Exception:
-            pass
+        # Unwrap shell wrapper scripts recursively
+        for _ in range(5):
+            try:
+                with open(path, "r", errors="ignore") as f:
+                    first = f.readline()
+                    if not first.startswith("#!"):
+                        break
+                    lines = [first] + f.readlines(4096)
+
+                found = None
+                for line in lines:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if "exec " in line:
+                        cand = line.split("exec ")[1].strip().split()[0].strip("\"'")
+                        found = cand
+                        break
+                    m = re.search(r'([\"\'\$\w\.\-\/]+(?:-bin|\.bin|electron|app\.asar|drawio|webots)[\"\'\$\w\.\-\/]*)', line)
+                    if m:
+                        found = m.group(1).strip("\"'")
+                        break
+
+                if found:
+                    script_dir = str(path.parent)
+                    cand_str = (
+                        found.replace("$SNAP", script_dir)
+                        .replace("${SNAP}", script_dir)
+                        .replace("$webots_home", script_dir)
+                        .replace("${webots_home}", script_dir)
+                        .replace("$DIR", script_dir)
+                    )
+                    cand_p = Path(cand_str)
+                    if not cand_p.is_absolute():
+                        cand_p = (path.parent / cand_str).resolve()
+                    if cand_p.exists() and cand_p != path:
+                        path = cand_p
+                    else:
+                        break
+                else:
+                    break
+            except Exception:
+                break
 
         parent = path.parent
         # 1. Electron markers
         if (
             (parent / "resources" / "app.asar").exists() or
             (parent.parent / "resources" / "app.asar").exists() or
-            (parent / "electron").exists()
+            "electron" in path.name.lower() or
+            "app.asar" in str(path)
         ):
             return RuntimeType.ELECTRON
 
@@ -222,13 +254,33 @@ def detect_runtime_from_binary(exe_path: str) -> RuntimeType:
         ):
             return RuntimeType.CHROMIUM
 
-        # 3. Tauri / WebKit markers
+        # 3. Qt markers
+        if (
+            (parent / "qt.conf").exists() or
+            (parent.parent / "bin" / "qt.conf").exists()
+        ):
+            return RuntimeType.QT
+
+        # 4. Tauri / WebKit markers
         if (
             (parent / "tauri.conf.json").exists() or
             "cline" in path.name.lower() or
             "tauri" in path.name.lower()
         ):
             return RuntimeType.TAURI_WEBKIT
+
+        # 5. ELF header inspection for Qt and GTK
+        try:
+            with open(path, "rb") as f:
+                data = f.read(150000)
+                if b"libQt6" in data or b"libQt5" in data or b"QtCore" in data or b"webots" in data:
+                    return RuntimeType.QT
+                if b"libgtk-3" in data or b"libgtk-4" in data or b"gtk_" in data:
+                    return RuntimeType.GTK
+                if b"Chrome" in data or b"chrome" in data:
+                    return RuntimeType.CHROMIUM
+        except Exception:
+            pass
 
     except Exception:
         pass
@@ -240,11 +292,11 @@ def resolve_app_spec(exe_path: str) -> AppSpec:
     """Resolve an AppSpec from the declarative registry or dynamic inspection."""
     base_name = Path(exe_path).name.lower()
 
-    # 1. Exact match in registry
+    # 1. Exact match in registry (if user explicitly provided overrides)
     if base_name in APP_REGISTRY:
         return APP_REGISTRY[base_name]
 
-    # 2. Prefix match in registry (e.g. google-chrome-stable -> google-chrome)
+    # 2. Prefix match in registry
     for reg_name, spec in APP_REGISTRY.items():
         if base_name.startswith(reg_name):
             return spec
@@ -252,7 +304,10 @@ def resolve_app_spec(exe_path: str) -> AppSpec:
     # 3. Dynamic runtime detection
     runtime = detect_runtime_from_binary(exe_path)
     if runtime in (RuntimeType.CHROMIUM, RuntimeType.ELECTRON):
-        # Default to AT-SPI universal inspection; no remote-debugging-port or anti-debug triggers
+        return AppSpec(name=base_name, runtime=runtime, debug_protocol="atspi", supports_cdp=False)
+    elif runtime == RuntimeType.QT:
+        return AppSpec(name=base_name, runtime=runtime, debug_protocol="atspi", supports_cdp=False)
+    elif runtime == RuntimeType.GTK:
         return AppSpec(name=base_name, runtime=runtime, debug_protocol="atspi", supports_cdp=False)
     elif runtime == RuntimeType.TAURI_WEBKIT:
         return AppSpec(name=base_name, runtime=runtime, debug_protocol="webkit")
@@ -304,8 +359,8 @@ def prepare_command(
                 break
 
     # Resolve application specification
-    app_spec = spec or resolve_app_spec(raw_exe)
-    app_name = app_spec.name
+    app_spec = spec or resolve_app_spec(cmd[0])
+    app_name = Path(raw_exe).name.lower()
 
     # In-project persistent profile directory for this application/session
     app_profile_name = f"{app_name}-{session_id}" if session_id else app_name
@@ -332,16 +387,21 @@ def prepare_command(
         "XDG_SESSION_TYPE": "wayland",
         "GDK_BACKEND": "wayland",
         "QT_QPA_PLATFORM": "wayland",
+        "CLUTTER_BACKEND": "wayland",
+        "SDL_VIDEODRIVER": "wayland",
         "MOZ_ENABLE_WAYLAND": "1",
+        "ELECTRON_OZONE_PLATFORM_HINT": "wayland",
         # Route application data home strictly inside project storage
         "XDG_DATA_HOME": str(STORAGE_DIR / "data"),
         "XDG_CONFIG_HOME": str(profile_dir / "config"),
         "XDG_CACHE_HOME": str(profile_dir / "cache"),
+        "XDG_STATE_HOME": str(profile_dir / "state"),
         # Enable accessibility bus bridging for AT-SPI inspection
         "ACCESSIBILITY_ENABLED": "1",
         "GNOME_ACCESSIBILITY": "1",
         "QT_ACCESSIBILITY": "1",
         "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1",
+        "NO_AT_BRIDGE": "0",
     }
     env.update(snap_env)
     env.update(app_spec.env_overrides)
@@ -402,5 +462,12 @@ def prepare_command(
         metadata["debug_protocol"] = "webkit"
         env["WEBKIT_INSPECTOR_SERVER"] = f"127.0.0.1:{port}"
         env["WEBKIT_INSPECTOR_HTTP_SERVER"] = f"127.0.0.1:{port}"
+
+    elif app_spec.runtime == RuntimeType.QT:
+        # Guarantee native Wayland platform for Qt applications
+        if "-platform" not in cmd:
+            cmd[1:1] = ["-platform", "wayland"]
+        if app_spec.default_flags:
+            cmd.extend([f for f in app_spec.default_flags if f not in cmd])
 
     return cmd, env, metadata

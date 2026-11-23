@@ -78,7 +78,12 @@ class WaylandInputDriver:
         """
         Click mouse button at current position or specified (x, y).
         Buttons: 'left', 'right', 'middle'.
+        Also supports click(x, y) positional arguments.
         """
+        if isinstance(button, (int, float)):
+            x, y = int(button), int(x) if x is not None else None
+            button = "left"
+
         if x is not None and y is not None:
             self.move_to(x, y)
             time.sleep(0.05)

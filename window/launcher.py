@@ -7,11 +7,12 @@ Guarantees:
      automatically includes --no-sandbox only when the binary requires it (as specified
      in their desktop entry).
    - System/Snap binaries (Brave, Chrome) maintain their full Linux sandboxing.
-2. Host Data & Keyring Isolation:
-   - For Chromium-family & Electron apps (Brave, Chrome, Edge, VS Code, Antigravity IDE):
-     - Uses disposable or isolated user-data-dirs (/tmp/amice-run-*).
-     - Forces --password-store=basic so the host GNOME Keyring is NEVER touched or locked out.
-     - Forces --remote-debugging-address=127.0.0.1 on a free ephemeral port.
+2. In-Project Profile & Keyring Isolation:
+   - User data directories and profiles are stored directly inside the project directory:
+     `<project_root>/storage/profiles/<app_name>/`
+   - Keyrings are isolated inside `<project_root>/storage/keyrings/` on the private bus.
+   - For Chromium/Electron, uses --password-store=gnome-libsecret against the isolated
+     agent keyring (or basic fallback).
 3. Snap Confinement Resolution:
    - Resolves underlying binary targets when launched within nested displays to avoid
      snap-confine namespace re-entry conflicts.
@@ -29,11 +30,23 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+STORAGE_DIR = PROJECT_ROOT / "storage"
+PROFILES_DIR = STORAGE_DIR / "profiles"
+SESSIONS_DIR = STORAGE_DIR / "sessions"
+KEYRINGS_DIR = STORAGE_DIR / "keyrings"
+
 CHROMIUM_EXES = {
     "brave", "brave-browser", "chrome", "google-chrome",
     "chromium", "chromium-browser", "microsoft-edge", "edge",
     "electron", "code", "vscodium", "antigravity", "antigravity-ide"
 }
+
+
+def ensure_storage_dirs():
+    PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    KEYRINGS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def find_free_port(start_port: int = 9222, max_tries: int = 100, excluded: Optional[Set[int]] = None) -> int:
@@ -103,7 +116,6 @@ def needs_no_sandbox(exe_path: str) -> bool:
     sandbox_bin = parent / "chrome-sandbox"
     if sandbox_bin.exists():
         st = sandbox_bin.stat()
-        # If it's not setuid root (4755), Chromium/Electron will abort unless --no-sandbox is passed
         is_suid_root = (st.st_uid == 0) and (st.st_mode & 0o4000 != 0)
         return not is_suid_root
     return False
@@ -113,14 +125,17 @@ def prepare_command(
     cmd: List[str],
     wayland_socket: str = "wayland-1",
     used_ports: Optional[Set[int]] = None,
-    custom_profile_dir: Optional[str] = None
+    session_id: Optional[str] = None
 ) -> Tuple[List[str], Dict[str, str], Dict]:
     """
     Sanitize and configure command arguments and environment for safe sandboxed execution.
+    All profiles and session data reside directly inside <project_root>/storage/.
     Returns: (argv, env_overrides, metadata)
     """
     if not cmd:
         raise ValueError("Cannot prepare an empty command")
+
+    ensure_storage_dirs()
 
     cmd = list(cmd)
     raw_exe = cmd[0]
@@ -149,6 +164,11 @@ def prepare_command(
         "tauri" in base_exe
     )
 
+    # In-project persistent profile directory for this application/session
+    app_profile_name = f"{base_exe}-{session_id}" if session_id else base_exe
+    profile_dir = PROFILES_DIR / app_profile_name
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
     # Base sandboxed environment
     env = {
         "WAYLAND_DISPLAY": wayland_socket,
@@ -156,6 +176,10 @@ def prepare_command(
         "GDK_BACKEND": "wayland",
         "QT_QPA_PLATFORM": "wayland",
         "MOZ_ENABLE_WAYLAND": "1",
+        # Route application data home strictly inside project storage
+        "XDG_DATA_HOME": str(STORAGE_DIR / "data"),
+        "XDG_CONFIG_HOME": str(profile_dir / "config"),
+        "XDG_CACHE_HOME": str(profile_dir / "cache"),
         # Enable accessibility bus bridging for AT-SPI inspection
         "ACCESSIBILITY_ENABLED": "1",
         "GNOME_ACCESSIBILITY": "1",
@@ -172,7 +196,8 @@ def prepare_command(
         "is_tauri_webkit": is_tauri_webkit,
         "debug_protocol": None,
         "debug_port": None,
-        "profile_dir": None,
+        "profile_dir": str(profile_dir),
+        "session_id": session_id or "default"
     }
 
     if is_chromium_or_electron:
@@ -181,16 +206,12 @@ def prepare_command(
         metadata["debug_port"] = port
         metadata["debug_protocol"] = "cdp"
 
-        profile_dir = custom_profile_dir or f"/tmp/amice-run-{base_exe}-{port}"
-        metadata["profile_dir"] = profile_dir
-        Path(profile_dir).mkdir(parents=True, exist_ok=True)
-
         chromium_args = [
             f"--remote-debugging-port={port}",
             "--remote-debugging-address=127.0.0.1",
             f"--user-data-dir={profile_dir}",
-            # CRITICAL SECURITY RULE: Do NOT use host GNOME Keyring
-            "--password-store=basic",
+            # Use the isolated in-project agent keyring
+            "--password-store=gnome-libsecret",
             # Enable DOM accessibility tree
             "--force-renderer-accessibility",
             "--ozone-platform=wayland",

@@ -1,0 +1,16 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Agent runtime sessions and persistent storage (ignored from git for privacy & security)
+storage/sessions/
+storage/profiles/
+storage/keyrings/
+storage/logs/
+*.keyring
+*.keystore
+
+# Local test screenshots
+*.png
+*.jpg

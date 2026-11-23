@@ -6,12 +6,15 @@ Key features:
    - Starts 'cage' connected to the host display (wayland-0) so it creates an on-screen
      nested desktop window.
    - Assigns client apps inside it to its own nested Wayland socket (wayland-1).
-2. Private Session D-Bus & a11y Registry:
+2. Private Session D-Bus & Dedicated Agent Keyring:
    - Starts an independent dbus-daemon session so D-Bus single-instance apps (Brave, Code, Antigravity IDE)
      stay inside the amice display instead of hijacking windows on the host desktop.
-3. Clean State & Cleanup:
-   - Records session PIDs, debug ports, and socket paths to ~/.local/share/amice/state.json.
-   - Guaranteed graceful termination on stop().
+   - Automatically initializes an in-project AgentKeyring (<project_root>/storage/keyrings/).
+3. In-Project Persistent Storage:
+   - State, profiles, and sessions live strictly inside <project_root>/storage/.
+4. Clean State & Cleanup:
+   - Records session PIDs, debug ports, and socket paths.
+   - Guaranteed graceful termination of cage, private D-Bus, and agent keyring daemon.
 """
 
 import json
@@ -22,19 +25,21 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from window.launcher import prepare_command
+from window.launcher import (
+    PROJECT_ROOT,
+    STORAGE_DIR,
+    SESSIONS_DIR,
+    KEYRINGS_DIR,
+    ensure_storage_dirs,
+    prepare_command,
+)
+from window.keyring import AgentKeyring
 
 
 RUN_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
-STATE_DIR = Path.home() / ".local" / "share" / "amice"
-STATE_FILE = STATE_DIR / "display.json"
-LOGS_DIR = STATE_DIR / "logs"
+LOGS_DIR = STORAGE_DIR / "logs"
+STATE_FILE = STORAGE_DIR / "display.json"
 HOST_WAYLAND = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
-
-
-def ensure_state_dirs():
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -53,6 +58,7 @@ def get_existing_sockets() -> set:
 
 def start_display_bus() -> Dict[str, any]:
     """Start a private session D-Bus daemon for the display."""
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
     bus_conf = LOGS_DIR / "session-bus.conf"
     bus_conf.write_text(
         '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"\n'
@@ -86,11 +92,14 @@ def start_display_bus() -> Dict[str, any]:
     return {"address": address, "pid": int(pid_str)}
 
 
-def start(command: Optional[List[str]] = None) -> Dict:
+def start(command: Optional[List[str]] = None, session_id: Optional[str] = None) -> Dict:
     """
     Launch the amice nested Wayland compositor (cage) and run command.
+    Stores all profile and session data inside <project_root>/storage/.
     """
-    ensure_state_dirs()
+    ensure_storage_dirs()
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
     current = status()
     if current.get("running"):
         return {"ok": True, "already_running": True, "state": current}
@@ -98,13 +107,17 @@ def start(command: Optional[List[str]] = None) -> Dict:
     default_cmd = command if command else ["gnome-terminal", "--wait"]
     existing_socks = get_existing_sockets()
 
-    # Start private D-Bus session
+    # 1. Start private D-Bus session
     bus = start_display_bus()
 
-    # Prepare command and sandboxed environment
-    argv, app_env, meta = prepare_command(default_cmd)
+    # 2. Start dedicated in-project Agent Keyring daemon on the private bus
+    agent_keyring = AgentKeyring(KEYRINGS_DIR, bus["address"])
+    keyring_info = agent_keyring.start()
 
-    # Cage environment connects to host compositor to create its top-level window
+    # 3. Prepare command and sandboxed environment (pointing to project storage)
+    argv, app_env, meta = prepare_command(default_cmd, session_id=session_id)
+
+    # 4. Cage environment connects to host compositor to create its top-level window
     cage_env = os.environ.copy()
     cage_env.update(app_env)
     cage_env["WAYLAND_DISPLAY"] = HOST_WAYLAND
@@ -122,11 +135,12 @@ def start(command: Optional[List[str]] = None) -> Dict:
         start_new_session=True
     )
 
-    # Detect newly spawned nested Wayland socket (e.g. wayland-1)
+    # 5. Detect newly spawned nested Wayland socket (e.g. wayland-1)
     assigned_socket = None
     for _ in range(50):
         time.sleep(0.1)
         if proc.poll() is not None:
+            agent_keyring.stop()
             os.kill(bus["pid"], signal.SIGTERM)
             return {"ok": False, "error": f"cage exited immediately with code {proc.returncode}"}
 
@@ -137,6 +151,7 @@ def start(command: Optional[List[str]] = None) -> Dict:
 
     if not assigned_socket:
         proc.kill()
+        agent_keyring.stop()
         os.kill(bus["pid"], signal.SIGTERM)
         return {"ok": False, "error": "Could not detect active Wayland socket for cage"}
 
@@ -144,8 +159,11 @@ def start(command: Optional[List[str]] = None) -> Dict:
         "pid": proc.pid,
         "socket": assigned_socket,
         "bus": bus,
+        "keyring": keyring_info,
         "apps": [argv],
         "meta": [meta],
+        "session_id": meta.get("session_id", "default"),
+        "profile_dir": meta.get("profile_dir"),
         "started_at": time.time(),
     }
     STATE_FILE.write_text(json.dumps(state, indent=2))
@@ -155,6 +173,9 @@ def start(command: Optional[List[str]] = None) -> Dict:
         "pid": proc.pid,
         "socket": assigned_socket,
         "app": meta["app"],
+        "session_id": meta.get("session_id"),
+        "profile_dir": meta.get("profile_dir"),
+        "keyring_dir": str(KEYRINGS_DIR),
         "debug_port": meta.get("debug_port"),
         "debug_protocol": meta.get("debug_protocol")
     }
@@ -162,7 +183,7 @@ def start(command: Optional[List[str]] = None) -> Dict:
 
 def status() -> Dict:
     """Return the active amice display state."""
-    ensure_state_dirs()
+    ensure_storage_dirs()
     if not STATE_FILE.exists():
         return {"ok": True, "running": False}
 
@@ -177,8 +198,8 @@ def status() -> Dict:
 
 
 def stop() -> Dict:
-    """Terminate the amice display, its D-Bus session, and all child processes."""
-    ensure_state_dirs()
+    """Terminate the amice display, private D-Bus session, agent keyring, and child processes."""
+    ensure_storage_dirs()
     if not STATE_FILE.exists():
         return {"ok": True, "was_running": False}
 
@@ -186,7 +207,9 @@ def stop() -> Dict:
         data = json.loads(STATE_FILE.read_text())
         pid = data.get("pid")
         bus_pid = data.get("bus", {}).get("pid")
+        keyring_pid = data.get("keyring", {}).get("pid")
 
+        # Kill nested compositor process group
         if pid and is_pid_alive(pid):
             try:
                 os.killpg(pid, signal.SIGTERM)
@@ -196,6 +219,14 @@ def stop() -> Dict:
             except OSError:
                 pass
 
+        # Kill agent keyring daemon
+        if keyring_pid and is_pid_alive(keyring_pid):
+            try:
+                os.killpg(keyring_pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+        # Kill private D-Bus daemon
         if bus_pid and is_pid_alive(bus_pid):
             try:
                 os.kill(bus_pid, signal.SIGTERM)

@@ -2,8 +2,11 @@
 window.launcher - Secure, sandbox-safe application launcher for amice.
 
 Guarantees:
-1. Strict Sandbox Preservation:
-   - Does NOT strip sandboxes globally. Kernel namespaces and AppArmor profiles remain active.
+1. SUID Sandbox Handling:
+   - For applications installed in ~/.local where chrome-sandbox lacks SUID root (4755),
+     automatically includes --no-sandbox only when the binary requires it (as specified
+     in their desktop entry).
+   - System/Snap binaries (Brave, Chrome) maintain their full Linux sandboxing.
 2. Host Data & Keyring Isolation:
    - For Chromium-family & Electron apps (Brave, Chrome, Edge, VS Code, Antigravity IDE):
      - Uses disposable or isolated user-data-dirs (/tmp/amice-run-*).
@@ -94,6 +97,18 @@ def resolve_snap_internal_binary(cmd_name: str) -> Optional[str]:
     return None
 
 
+def needs_no_sandbox(exe_path: str) -> bool:
+    """Check if the executable has an unprivileged chrome-sandbox in its directory."""
+    parent = Path(exe_path).resolve().parent
+    sandbox_bin = parent / "chrome-sandbox"
+    if sandbox_bin.exists():
+        st = sandbox_bin.stat()
+        # If it's not setuid root (4755), Chromium/Electron will abort unless --no-sandbox is passed
+        is_suid_root = (st.st_uid == 0) and (st.st_mode & 0o4000 != 0)
+        return not is_suid_root
+    return False
+
+
 def prepare_command(
     cmd: List[str],
     wayland_socket: str = "wayland-1",
@@ -176,12 +191,15 @@ def prepare_command(
             f"--user-data-dir={profile_dir}",
             # CRITICAL SECURITY RULE: Do NOT use host GNOME Keyring
             "--password-store=basic",
-            # Enable DOM accessibility tree without breaking sandbox
+            # Enable DOM accessibility tree
             "--force-renderer-accessibility",
             "--ozone-platform=wayland",
             "--no-first-run",
             "--no-default-browser-check",
         ]
+
+        if needs_no_sandbox(cmd[0]):
+            chromium_args.append("--no-sandbox")
 
         # Filter out existing duplicates if user provided them
         flags_to_add = []

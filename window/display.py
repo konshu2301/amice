@@ -3,10 +3,11 @@ window.display - Manages the isolated Wayland compositor session (cage).
 
 Key features:
 1. Pure Isolated Wayland Socket:
-   - Starts 'cage' with a dedicated socket name (e.g., wayland-1).
-   - Never exposes windows to the host compositor (wayland-0) unless explicitly requested.
+   - Starts 'cage' connected to the host display (wayland-0) so it creates an on-screen
+     nested desktop window.
+   - Assigns client apps inside it to its own nested Wayland socket (wayland-1).
 2. Private Session D-Bus & a11y Registry:
-   - Starts an independent dbus-daemon session so D-Bus single-instance apps (Brave, Code, Slack)
+   - Starts an independent dbus-daemon session so D-Bus single-instance apps (Brave, Code, Antigravity IDE)
      stay inside the amice display instead of hijacking windows on the host desktop.
 3. Clean State & Cleanup:
    - Records session PIDs, debug ports, and socket paths to ~/.local/share/amice/state.json.
@@ -28,6 +29,7 @@ RUN_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
 STATE_DIR = Path.home() / ".local" / "share" / "amice"
 STATE_FILE = STATE_DIR / "display.json"
 LOGS_DIR = STATE_DIR / "logs"
+HOST_WAYLAND = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
 
 
 def ensure_state_dirs():
@@ -100,11 +102,12 @@ def start(command: Optional[List[str]] = None) -> Dict:
     bus = start_display_bus()
 
     # Prepare command and sandboxed environment
-    argv, app_env, meta = prepare_command(default_cmd, wayland_socket="wayland-1")
+    argv, app_env, meta = prepare_command(default_cmd)
 
-    # Inherit current OS environment, inject private bus & sandboxed overrides
+    # Cage environment connects to host compositor to create its top-level window
     cage_env = os.environ.copy()
     cage_env.update(app_env)
+    cage_env["WAYLAND_DISPLAY"] = HOST_WAYLAND
     cage_env["DBUS_SESSION_BUS_ADDRESS"] = bus["address"]
     cage_env.pop("DISPLAY", None)
 
@@ -119,16 +122,15 @@ def start(command: Optional[List[str]] = None) -> Dict:
         start_new_session=True
     )
 
-    # Detect assigned Wayland socket
+    # Detect newly spawned nested Wayland socket (e.g. wayland-1)
     assigned_socket = None
-    for _ in range(30):
+    for _ in range(50):
         time.sleep(0.1)
         if proc.poll() is not None:
-            # Cage exited prematurely
             os.kill(bus["pid"], signal.SIGTERM)
             return {"ok": False, "error": f"cage exited immediately with code {proc.returncode}"}
 
-        new_socks = get_existing_sockets() - existing_socks
+        new_socks = get_existing_sockets() - existing_socks - {HOST_WAYLAND}
         if new_socks:
             assigned_socket = sorted(new_socks)[0]
             break
@@ -203,6 +205,7 @@ def stop() -> Dict:
         STATE_FILE.unlink(missing_ok=True)
 
     return {"ok": True, "stopped": True}
+
 
 if __name__ == "__main__":
     import sys

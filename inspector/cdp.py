@@ -118,6 +118,9 @@ EXTRACT_ELEMENTS_JS = """
         return '';
     }
 
+    const textTags = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'pre', 'code', 'figcaption', 'li', 'td', 'th', 'dt', 'dd', 'cite', 'caption', 'label']);
+    const blockTags = new Set(['div', 'p', 'section', 'article', 'main', 'header', 'footer', 'ul', 'ol', 'form', 'table', 'details']);
+
     const results = [];
     const elements = document.querySelectorAll('*');
     let id = 0;
@@ -126,9 +129,7 @@ EXTRACT_ELEMENTS_JS = """
 
     for (const el of elements) {
         const tag = el.tagName.toLowerCase();
-        
-        // Filter pure SVG sub-geometry and inline SVGs wrapped in interactive parents
-        if (['path', 'g', 'polygon', 'polyline', 'circle', 'rect', 'line', 'use'].includes(tag)) continue;
+        if (['script', 'style', 'noscript', 'svg', 'path', 'g', 'polygon', 'polyline', 'circle', 'rect', 'line', 'use'].includes(tag)) continue;
         if (tag === 'svg' && (el.closest('button') || el.closest('a') || el.closest('summary'))) continue;
 
         const rect = el.getBoundingClientRect();
@@ -146,8 +147,6 @@ EXTRACT_ELEMENTS_JS = """
             if (!el.getAttribute('role') && !text) continue;
         }
 
-        const role = el.getAttribute('role') || tag;
-
         const isInteractive = (
             ['a', 'button', 'input', 'textarea', 'select', 'summary'].includes(tag) ||
             Boolean(el.getAttribute('role')) ||
@@ -156,17 +155,30 @@ EXTRACT_ELEMENTS_JS = """
             style.cursor === 'pointer'
         );
 
-        if (isInteractive || (text && text.length > 0 && text.length < 120)) {
+        const isTextTag = textTags.has(tag);
+        const hasBlockChildren = Array.from(el.children).some(c => blockTags.has(c.tagName.toLowerCase()));
+        const isContentBlock = isTextTag || (!hasBlockChildren && (tag === 'div' || tag === 'span' || tag === 'strong' || tag === 'em'));
+
+        if (isInteractive || (isContentBlock && text.length > 0)) {
             const x = Math.round(rect.left);
             const y = Math.round(rect.top);
             const w = Math.round(rect.width);
             const h = Math.round(rect.height);
             const inViewport = (rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw);
+
+            let role = el.getAttribute('role') || tag;
+            if (!isInteractive && isContentBlock) {
+                if (tag === 'p') role = 'paragraph';
+                else if (tag.startsWith('h') && tag.length === 2) role = 'heading';
+                else if (tag === 'li') role = 'listitem';
+                else if (!el.getAttribute('role')) role = 'text';
+            }
+
             results.push({
                 id: id++,
                 tag: tag,
                 role: role,
-                name: text.slice(0, 120),
+                name: text.slice(0, 300),
                 bbox: [x, y, w, h],
                 center: [Math.round(x + w / 2), Math.round(y + h / 2)],
                 in_viewport: inViewport

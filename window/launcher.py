@@ -1,24 +1,24 @@
 """
-window.launcher - Secure, sandbox-safe application launcher for amice.
+window.launcher - Extensible, sandbox-safe application launcher and profile manager.
 
-Guarantees:
-1. SUID Sandbox Handling:
-   - For applications installed in ~/.local where chrome-sandbox lacks SUID root (4755),
-     automatically includes --no-sandbox only when the binary requires it (as specified
-     in their desktop entry).
-   - System/Snap binaries (Brave, Chrome) maintain their full Linux sandboxing.
-2. In-Project Profile & Keyring Isolation:
-   - User data directories and profiles are stored directly inside the project directory:
-     `<project_root>/storage/profiles/<app_name>/`
-   - Keyrings are isolated inside `<project_root>/storage/keyrings/` on the private bus.
-   - For Chromium/Electron, uses --password-store=gnome-libsecret against the isolated
-     agent keyring (or basic fallback).
-3. Snap Confinement Resolution:
-   - Resolves underlying binary targets when launched within nested displays to avoid
-     snap-confine namespace re-entry conflicts.
-4. Clean Environment Separation:
-   - Binds to the designated Wayland socket (default: wayland-1).
-   - Clears host DISPLAY to prevent accidental X11 cross-display windows.
+Architecture:
+1. AppSpec & RuntimeType:
+   - Declarative data model representing an application's runtime family (Chromium,
+     Electron, Tauri/WebKit, Generic), debugging protocol (CDP, AT-SPI, WebKit),
+     userData directory layout, and default flags.
+2. Declarative APP_REGISTRY & Dynamic Detection:
+   - Central registry for known apps and their specific characteristics (e.g. Claude Desktop
+     disabling CDP switches, Cline using WebKit inspector).
+   - Dynamic runtime inspection: for unknown applications, automatically detects if the
+     binary is Electron, Chromium, or WebKit by inspecting ELF markers and directory assets.
+   - Dynamic registration API: callers can register new application profiles via register_app().
+3. Isolation & Security:
+   - In-project storage (<project_root>/storage/profiles/<app>/) with automated cleanup
+     of stale Singleton locks.
+   - Dedicated SecretService / GNOME Keyring binding on isolated private D-Bus bus.
+   - Automated SUID sandbox detection (never forcing --no-sandbox unless required).
+4. Wayland Nesting:
+   - Dedicated socket binding (wayland-1), clean display isolation.
 """
 
 import os
@@ -26,6 +26,8 @@ import re
 import shutil
 import socket
 import subprocess
+from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -36,12 +38,70 @@ PROFILES_DIR = STORAGE_DIR / "profiles"
 SESSIONS_DIR = STORAGE_DIR / "sessions"
 KEYRINGS_DIR = STORAGE_DIR / "keyrings"
 
-CHROMIUM_EXES = {
-    "brave", "brave-browser", "chrome", "google-chrome",
-    "chromium", "chromium-browser", "microsoft-edge", "edge",
-    "electron", "code", "vscodium", "antigravity", "antigravity-ide",
-    "claude", "claude-desktop"
+
+class RuntimeType(str, Enum):
+    CHROMIUM = "chromium"
+    ELECTRON = "electron"
+    TAURI_WEBKIT = "tauri_webkit"
+    GENERIC = "generic"
+
+
+@dataclass
+class AppSpec:
+    """Declarative specification for an application's execution profile."""
+    name: str
+    runtime: RuntimeType = RuntimeType.GENERIC
+    debug_protocol: Optional[str] = None  # "cdp", "atspi", "webkit", None
+    supports_cdp: bool = True
+    user_data_subdir: Optional[str] = None  # Subdirectory inside profile, e.g. "config/Claude"
+    default_flags: List[str] = field(default_factory=list)
+    env_overrides: Dict[str, str] = field(default_factory=dict)
+
+
+# Declarative registry of known applications and their specific runtime profiles
+APP_REGISTRY: Dict[str, AppSpec] = {
+    # Web Browsers (Chromium-based)
+    "brave": AppSpec("brave", RuntimeType.CHROMIUM, debug_protocol="cdp"),
+    "brave-browser": AppSpec("brave-browser", RuntimeType.CHROMIUM, debug_protocol="cdp"),
+    "chrome": AppSpec("chrome", RuntimeType.CHROMIUM, debug_protocol="cdp"),
+    "google-chrome": AppSpec("google-chrome", RuntimeType.CHROMIUM, debug_protocol="cdp"),
+    "chromium": AppSpec("chromium", RuntimeType.CHROMIUM, debug_protocol="cdp"),
+    "chromium-browser": AppSpec("chromium-browser", RuntimeType.CHROMIUM, debug_protocol="cdp"),
+    "edge": AppSpec("edge", RuntimeType.CHROMIUM, debug_protocol="cdp"),
+    "microsoft-edge": AppSpec("microsoft-edge", RuntimeType.CHROMIUM, debug_protocol="cdp"),
+
+    # Code Editors & Developer IDEs
+    "code": AppSpec("code", RuntimeType.ELECTRON, debug_protocol="cdp"),
+    "vscodium": AppSpec("vscodium", RuntimeType.ELECTRON, debug_protocol="cdp"),
+    "antigravity": AppSpec("antigravity", RuntimeType.ELECTRON, debug_protocol="cdp"),
+    "antigravity-ide": AppSpec("antigravity-ide", RuntimeType.ELECTRON, debug_protocol="cdp"),
+    "electron": AppSpec("electron", RuntimeType.ELECTRON, debug_protocol="cdp"),
+
+    # Desktop AI Assistants
+    "claude": AppSpec(
+        name="claude",
+        runtime=RuntimeType.ELECTRON,
+        debug_protocol="atspi",
+        supports_cdp=False,  # Claude desktop binary blocks --remote-debugging-port
+        user_data_subdir="config/Claude",
+    ),
+    "claude-desktop": AppSpec(
+        name="claude-desktop",
+        runtime=RuntimeType.ELECTRON,
+        debug_protocol="atspi",
+        supports_cdp=False,
+        user_data_subdir="config/Claude",
+    ),
+
+    # Tauri / WebKit Applications
+    "cline": AppSpec("cline", RuntimeType.TAURI_WEBKIT, debug_protocol="webkit"),
+    "tauri": AppSpec("tauri", RuntimeType.TAURI_WEBKIT, debug_protocol="webkit"),
 }
+
+
+def register_app(name: str, spec: AppSpec):
+    """Dynamically register or customize an application profile."""
+    APP_REGISTRY[name.lower()] = spec
 
 
 def ensure_storage_dirs():
@@ -78,6 +138,7 @@ def resolve_snap_internal_binary(cmd_name: str) -> Optional[str]:
         for y in cand_yaml:
             if y.parent.parent.name == snap_name:
                 snap_yaml = y
+                snap_name = y.parent.parent.name
                 break
 
     if not snap_yaml.exists():
@@ -91,24 +152,101 @@ def resolve_snap_internal_binary(cmd_name: str) -> Optional[str]:
         if not match:
             return None
 
-        target = f"/snap/{snap_yaml.parent.parent.name}/current/{match.group(1)}"
-        if target.endswith(".sh") and Path(target).exists():
-            sh_text = Path(target).read_text(errors="ignore")
+        current_dir = snap_yaml.parent.parent
+        target = current_dir / match.group(1).lstrip("/")
+        if target.suffix == ".sh" and target.exists():
+            sh_text = target.read_text(errors="ignore")
             for line in sh_text.splitlines():
                 words = line.strip().split()
                 if "exec" in words:
                     idx = words.index("exec")
                     if idx + 1 < len(words):
                         sub = words[idx + 1].strip("\"'").replace("$SNAP/", "").replace("${SNAP}/", "").lstrip("/")
-                        resolved = f"/snap/{snap_yaml.parent.parent.name}/current/{sub}"
-                        if Path(resolved).exists():
-                            return resolved
-        if Path(target).exists():
-            return target
+                        resolved = current_dir / sub
+                        if resolved.exists():
+                            return str(resolved)
+        if target.exists():
+            return str(target)
     except Exception:
         pass
 
     return None
+
+
+def detect_runtime_from_binary(exe_path: str) -> RuntimeType:
+    """Dynamically inspect an executable file to determine its runtime family."""
+    try:
+        p = shutil.which(exe_path) or exe_path
+        path = Path(p).resolve()
+
+        # Unwrap shell wrapper scripts (e.g. in ~/.local/bin/ or /usr/bin/)
+        try:
+            with open(path, "r", errors="ignore") as f:
+                first = f.readline()
+                if first.startswith("#!"):
+                    for line in f:
+                        if "exec " in line:
+                            parts = line.split("exec ")[1].strip().split()
+                            if parts:
+                                cand = parts[0].strip("\"'")
+                                if Path(cand).exists():
+                                    path = Path(cand).resolve()
+                                    break
+        except Exception:
+            pass
+
+        parent = path.parent
+        # 1. Electron markers
+        if (
+            (parent / "resources" / "app.asar").exists() or
+            (parent.parent / "resources" / "app.asar").exists() or
+            (parent / "electron").exists()
+        ):
+            return RuntimeType.ELECTRON
+
+        # 2. Chromium markers
+        if (
+            (parent / "chrome-sandbox").exists() or
+            (parent.parent / "chrome-sandbox").exists() or
+            (parent / "chrome_crashpad_handler").exists()
+        ):
+            return RuntimeType.CHROMIUM
+
+        # 3. Tauri / WebKit markers
+        if (
+            (parent / "tauri.conf.json").exists() or
+            "cline" in path.name.lower() or
+            "tauri" in path.name.lower()
+        ):
+            return RuntimeType.TAURI_WEBKIT
+
+    except Exception:
+        pass
+
+    return RuntimeType.GENERIC
+
+
+def resolve_app_spec(exe_path: str) -> AppSpec:
+    """Resolve an AppSpec from the declarative registry or dynamic inspection."""
+    base_name = Path(exe_path).name.lower()
+
+    # 1. Exact match in registry
+    if base_name in APP_REGISTRY:
+        return APP_REGISTRY[base_name]
+
+    # 2. Prefix match in registry (e.g. google-chrome-stable -> google-chrome)
+    for reg_name, spec in APP_REGISTRY.items():
+        if base_name.startswith(reg_name):
+            return spec
+
+    # 3. Dynamic runtime detection
+    runtime = detect_runtime_from_binary(exe_path)
+    if runtime in (RuntimeType.CHROMIUM, RuntimeType.ELECTRON):
+        return AppSpec(name=base_name, runtime=runtime, debug_protocol="cdp", supports_cdp=True)
+    elif runtime == RuntimeType.TAURI_WEBKIT:
+        return AppSpec(name=base_name, runtime=runtime, debug_protocol="webkit")
+    else:
+        return AppSpec(name=base_name, runtime=RuntimeType.GENERIC, debug_protocol="atspi")
 
 
 def needs_no_sandbox(exe_path: str) -> bool:
@@ -126,7 +264,8 @@ def prepare_command(
     cmd: List[str],
     wayland_socket: str = "wayland-1",
     used_ports: Optional[Set[int]] = None,
-    session_id: Optional[str] = None
+    session_id: Optional[str] = None,
+    spec: Optional[AppSpec] = None,
 ) -> Tuple[List[str], Dict[str, str], Dict]:
     """
     Sanitize and configure command arguments and environment for safe sandboxed execution.
@@ -140,47 +279,32 @@ def prepare_command(
 
     cmd = list(cmd)
     raw_exe = cmd[0]
-    base_exe = os.path.basename(raw_exe).lower()
     used_ports = used_ports or set()
 
-    # Resolve snap target if applicable
+    # Resolve snap internal binary if applicable
     snap_target = resolve_snap_internal_binary(raw_exe)
     if snap_target:
         cmd[0] = snap_target
-        base_exe = os.path.basename(snap_target).lower()
 
-    # Identify application runtime family
-    is_chromium_or_electron = (
-        base_exe in CHROMIUM_EXES or
-        "brave" in base_exe or
-        "chrome" in base_exe or
-        "chromium" in base_exe or
-        "electron" in base_exe or
-        "antigravity" in base_exe or
-        "code" in base_exe or
-        "claude" in base_exe
-    )
-
-    is_tauri_webkit = (
-        "cline" in base_exe or
-        "tauri" in base_exe
-    )
+    # Resolve application specification
+    app_spec = spec or resolve_app_spec(cmd[0])
+    app_name = app_spec.name
 
     # In-project persistent profile directory for this application/session
-    app_profile_name = f"{base_exe}-{session_id}" if session_id else base_exe
+    app_profile_name = f"{app_name}-{session_id}" if session_id else app_name
     profile_dir = PROFILES_DIR / app_profile_name
     profile_dir.mkdir(parents=True, exist_ok=True)
 
-    # Clean up stale Singleton lock files from previous runs
+    # Clean up stale Singleton lock files from previous ungraceful exits
     for lock_path in profile_dir.glob("**/Singleton*"):
         try:
             lock_path.unlink()
         except OSError:
             pass
 
-    # For specialized electron apps like Claude Desktop, config and userData align at config/Claude
-    if "claude" in base_exe:
-        user_data_path = profile_dir / "config" / "Claude"
+    # Resolve user data directory
+    if app_spec.user_data_subdir:
+        user_data_path = profile_dir / app_spec.user_data_subdir
         user_data_path.mkdir(parents=True, exist_ok=True)
     else:
         user_data_path = profile_dir
@@ -202,57 +326,52 @@ def prepare_command(
         "QT_ACCESSIBILITY": "1",
         "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1",
     }
+    env.update(app_spec.env_overrides)
 
     # Ensure host X11 display does not intercept the window
     env.pop("DISPLAY", None)
 
     metadata = {
-        "app": base_exe,
-        "is_chromium": is_chromium_or_electron,
-        "is_tauri_webkit": is_tauri_webkit,
-        "debug_protocol": None,
+        "app": app_name,
+        "runtime": app_spec.runtime.value,
+        "debug_protocol": app_spec.debug_protocol,
         "debug_port": None,
         "profile_dir": str(profile_dir),
         "session_id": session_id or "default"
     }
 
-    if is_chromium_or_electron:
-        if "claude" in base_exe:
-            metadata["debug_protocol"] = "atspi"
-            metadata["debug_port"] = None
-            chromium_args = [
-                f"--user-data-dir={user_data_path}",
-                "--password-store=gnome-libsecret",
-                "--force-renderer-accessibility",
-                "--ozone-platform=wayland",
-                "--enable-features=UseOzonePlatform,WaylandWindowDecorations",
-            ]
-        else:
+    # Apply runtime family flags
+    if app_spec.runtime in (RuntimeType.CHROMIUM, RuntimeType.ELECTRON):
+        flags = [
+            f"--user-data-dir={user_data_path}",
+            # Use the isolated in-project agent keyring
+            "--password-store=gnome-libsecret",
+            # Enable DOM accessibility tree
+            "--force-renderer-accessibility",
+            "--ozone-platform=wayland",
+            "--enable-features=UseOzonePlatform,WaylandWindowDecorations",
+        ]
+
+        if app_spec.supports_cdp:
             port = find_free_port(9222, excluded=used_ports)
             used_ports.add(port)
             metadata["debug_port"] = port
             metadata["debug_protocol"] = "cdp"
-
-            chromium_args = [
+            flags.extend([
                 f"--remote-debugging-port={port}",
                 "--remote-debugging-address=127.0.0.1",
-                f"--user-data-dir={user_data_path}",
-                # Use the isolated in-project agent keyring
-                "--password-store=gnome-libsecret",
-                # Enable DOM accessibility tree
-                "--force-renderer-accessibility",
-                "--ozone-platform=wayland",
-                "--enable-features=UseOzonePlatform,WaylandWindowDecorations",
                 "--no-first-run",
                 "--no-default-browser-check",
-            ]
+            ])
 
         if needs_no_sandbox(cmd[0]):
-            chromium_args.append("--no-sandbox")
+            flags.append("--no-sandbox")
+
+        flags.extend(app_spec.default_flags)
 
         # Filter out existing duplicates if user provided them
         flags_to_add = []
-        for arg in chromium_args:
+        for arg in flags:
             key = arg.split("=")[0]
             if not any(x == key or x.startswith(key + "=") for x in cmd):
                 flags_to_add.append(arg)
@@ -260,7 +379,7 @@ def prepare_command(
         # Insert after executable name
         cmd[1:1] = flags_to_add
 
-    elif is_tauri_webkit:
+    elif app_spec.runtime == RuntimeType.TAURI_WEBKIT:
         port = find_free_port(9222, excluded=used_ports)
         used_ports.add(port)
         metadata["debug_port"] = port

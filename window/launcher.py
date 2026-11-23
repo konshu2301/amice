@@ -16,7 +16,6 @@ Architecture:
    - In-project storage (<project_root>/storage/profiles/<app>/) with automated cleanup
      of stale Singleton locks.
    - Dedicated SecretService / GNOME Keyring binding on isolated private D-Bus bus.
-   - Automated SUID sandbox detection (never forcing --no-sandbox unless required).
 4. Wayland Nesting:
    - Dedicated socket binding (wayland-1), clean display isolation.
 """
@@ -315,17 +314,6 @@ def resolve_app_spec(exe_path: str) -> AppSpec:
         return AppSpec(name=base_name, runtime=RuntimeType.GENERIC, debug_protocol="atspi")
 
 
-def needs_no_sandbox(exe_path: str) -> bool:
-    """Check if the executable has an unprivileged chrome-sandbox in its directory."""
-    parent = Path(exe_path).resolve().parent
-    sandbox_bin = parent / "chrome-sandbox"
-    if sandbox_bin.exists():
-        st = sandbox_bin.stat()
-        is_suid_root = (st.st_uid == 0) and (st.st_mode & 0o4000 != 0)
-        return not is_suid_root
-    return False
-
-
 def prepare_command(
     cmd: List[str],
     wayland_socket: str = "wayland-1",
@@ -347,19 +335,8 @@ def prepare_command(
     raw_exe = cmd[0]
     used_ports = used_ports or set()
 
-    # Resolve snap internal binary if applicable
-    snap_target = resolve_snap_internal_binary(raw_exe)
-    snap_env = {}
-    if snap_target:
-        cmd[0] = snap_target
-        p = Path(snap_target)
-        for parent in p.parents:
-            if parent.name == "current":
-                snap_env["SNAP"] = str(parent)
-                break
-
     # Resolve application specification
-    app_spec = spec or resolve_app_spec(cmd[0])
+    app_spec = spec or resolve_app_spec(raw_exe)
     app_name = Path(raw_exe).name.lower()
 
     # In-project persistent profile directory for this application/session
@@ -404,7 +381,6 @@ def prepare_command(
         "NO_AT_BRIDGE": "0",
         "AT_SPI_BUS_ADDRESS": os.environ.get("AT_SPI_BUS_ADDRESS", f"unix:path=/run/user/{os.getuid()}/at-spi/bus_0"),
     }
-    env.update(snap_env)
     env.update(app_spec.env_overrides)
 
     # Ensure host X11 display does not intercept the window

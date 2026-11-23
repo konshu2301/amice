@@ -35,6 +35,7 @@ from window.launcher import (
     KEYRINGS_DIR,
     ensure_storage_dirs,
     prepare_command,
+    resolve_snap_internal_binary,
 )
 from window.keyring import AgentKeyring
 from window.notify import AgentNotifier
@@ -120,6 +121,13 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
     if current.get("running"):
         return {"ok": True, "already_running": True, "state": current}
 
+    # Clean up any stale nested wayland sockets from previous crashes
+    for sock_path in RUN_DIR.glob("wayland-[1-9]*"):
+        try:
+            sock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     default_cmd = command if command else ["gnome-terminal", "--wait"]
     existing_socks = get_existing_sockets()
 
@@ -144,7 +152,9 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
     cage_env = os.environ.copy()
     cage_env.update(app_env)
     cage_env["WAYLAND_DISPLAY"] = HOST_WAYLAND
-    cage_env["DBUS_SESSION_BUS_ADDRESS"] = bus["address"]
+    is_snap = bool(resolve_snap_internal_binary(default_cmd[0]))
+    if not is_snap:
+        cage_env["DBUS_SESSION_BUS_ADDRESS"] = bus["address"]
     if a11y_info.get("address"):
         cage_env["AT_SPI_BUS_ADDRESS"] = a11y_info["address"]
     cage_env.pop("DISPLAY", None)
@@ -278,6 +288,11 @@ def stop() -> Dict:
             except OSError:
                 pass
     finally:
+        for sock_path in RUN_DIR.glob("wayland-[1-9]*"):
+            try:
+                sock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         STATE_FILE.unlink(missing_ok=True)
 
     return {"ok": True, "stopped": True}

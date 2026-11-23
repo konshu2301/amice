@@ -21,6 +21,7 @@ Architecture:
    - Dedicated socket binding (wayland-1), clean display isolation.
 """
 
+import json
 import os
 import re
 import shutil
@@ -58,50 +59,70 @@ class AppSpec:
     env_overrides: Dict[str, str] = field(default_factory=dict)
 
 
-# Declarative registry of known applications and their specific runtime profiles
-APP_REGISTRY: Dict[str, AppSpec] = {
-    # Web Browsers (Chromium-based)
-    "brave": AppSpec("brave", RuntimeType.CHROMIUM, debug_protocol="cdp"),
-    "brave-browser": AppSpec("brave-browser", RuntimeType.CHROMIUM, debug_protocol="cdp"),
-    "chrome": AppSpec("chrome", RuntimeType.CHROMIUM, debug_protocol="cdp"),
-    "google-chrome": AppSpec("google-chrome", RuntimeType.CHROMIUM, debug_protocol="cdp"),
-    "chromium": AppSpec("chromium", RuntimeType.CHROMIUM, debug_protocol="cdp"),
-    "chromium-browser": AppSpec("chromium-browser", RuntimeType.CHROMIUM, debug_protocol="cdp"),
-    "edge": AppSpec("edge", RuntimeType.CHROMIUM, debug_protocol="cdp"),
-    "microsoft-edge": AppSpec("microsoft-edge", RuntimeType.CHROMIUM, debug_protocol="cdp"),
-
-    # Code Editors & Developer IDEs
-    "code": AppSpec("code", RuntimeType.ELECTRON, debug_protocol="cdp"),
-    "vscodium": AppSpec("vscodium", RuntimeType.ELECTRON, debug_protocol="cdp"),
-    "antigravity": AppSpec("antigravity", RuntimeType.ELECTRON, debug_protocol="cdp"),
-    "antigravity-ide": AppSpec("antigravity-ide", RuntimeType.ELECTRON, debug_protocol="cdp"),
-    "electron": AppSpec("electron", RuntimeType.ELECTRON, debug_protocol="cdp"),
-
-    # Desktop AI Assistants
-    "claude": AppSpec(
-        name="claude",
-        runtime=RuntimeType.ELECTRON,
-        debug_protocol="atspi",
-        supports_cdp=False,  # Claude desktop binary blocks --remote-debugging-port
-        user_data_subdir="config/Claude",
-    ),
-    "claude-desktop": AppSpec(
-        name="claude-desktop",
-        runtime=RuntimeType.ELECTRON,
-        debug_protocol="atspi",
-        supports_cdp=False,
-        user_data_subdir="config/Claude",
-    ),
-
-    # Tauri / WebKit Applications
-    "cline": AppSpec("cline", RuntimeType.TAURI_WEBKIT, debug_protocol="webkit"),
-    "tauri": AppSpec("tauri", RuntimeType.TAURI_WEBKIT, debug_protocol="webkit"),
-}
+APPS_CONFIG_FILE = Path(__file__).parent / "apps.json"
+USER_APPS_CONFIG_FILE = STORAGE_DIR / "apps.json"
 
 
-def register_app(name: str, spec: AppSpec):
-    """Dynamically register or customize an application profile."""
+def load_app_registry() -> Dict[str, AppSpec]:
+    """
+    Load application specifications from external JSON configuration files.
+    Merges default overrides from window/apps.json and project overrides from storage/apps.json.
+    """
+    registry: Dict[str, AppSpec] = {}
+
+    for config_path in [APPS_CONFIG_FILE, USER_APPS_CONFIG_FILE]:
+        if config_path.exists():
+            try:
+                data = json.loads(config_path.read_text(encoding="utf-8"))
+                for name, item in data.items():
+                    runtime_val = item.get("runtime", "generic")
+                    try:
+                        runtime = RuntimeType(runtime_val)
+                    except ValueError:
+                        runtime = RuntimeType.GENERIC
+
+                    registry[name.lower()] = AppSpec(
+                        name=name.lower(),
+                        runtime=runtime,
+                        debug_protocol=item.get("debug_protocol"),
+                        supports_cdp=item.get("supports_cdp", True),
+                        user_data_subdir=item.get("user_data_subdir"),
+                        default_flags=item.get("default_flags", []),
+                        env_overrides=item.get("env_overrides", {})
+                    )
+            except Exception:
+                pass
+
+    return registry
+
+
+# Active registry initialized from declarative JSON configuration
+APP_REGISTRY: Dict[str, AppSpec] = load_app_registry()
+
+
+def register_app(name: str, spec: AppSpec, persist: bool = False):
+    """
+    Dynamically register or customize an application profile.
+    If persist=True, saves the profile to storage/apps.json.
+    """
     APP_REGISTRY[name.lower()] = spec
+    if persist:
+        USER_APPS_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        current = {}
+        if USER_APPS_CONFIG_FILE.exists():
+            try:
+                current = json.loads(USER_APPS_CONFIG_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                current = {}
+        current[name.lower()] = {
+            "runtime": spec.runtime.value,
+            "debug_protocol": spec.debug_protocol,
+            "supports_cdp": spec.supports_cdp,
+            "user_data_subdir": spec.user_data_subdir,
+            "default_flags": spec.default_flags,
+            "env_overrides": spec.env_overrides
+        }
+        USER_APPS_CONFIG_FILE.write_text(json.dumps(current, indent=2), encoding="utf-8")
 
 
 def ensure_storage_dirs():

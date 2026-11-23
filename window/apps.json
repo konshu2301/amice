@@ -16,5 +16,11 @@
     "runtime": "tauri_webkit",
     "debug_protocol": "webkit",
     "comment": "Tauri WebKit application utilizing WebKit inspector server"
+  },
+  "drawio": {
+    "runtime": "electron",
+    "debug_protocol": "atspi",
+    "supports_cdp": false,
+    "comment": "draw.io desktop application"
   }
 }

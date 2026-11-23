@@ -175,17 +175,6 @@ def resolve_snap_internal_binary(cmd_name: str) -> Optional[str]:
 
         current_dir = snap_yaml.parent.parent
         target = current_dir / match.group(1).lstrip("/")
-        if target.suffix == ".sh" and target.exists():
-            sh_text = target.read_text(errors="ignore")
-            for line in sh_text.splitlines():
-                words = line.strip().split()
-                if "exec" in words:
-                    idx = words.index("exec")
-                    if idx + 1 < len(words):
-                        sub = words[idx + 1].strip("\"'").replace("$SNAP/", "").replace("${SNAP}/", "").lstrip("/")
-                        resolved = current_dir / sub
-                        if resolved.exists():
-                            return str(resolved)
         if target.exists():
             return str(target)
     except Exception:
@@ -305,11 +294,17 @@ def prepare_command(
 
     # Resolve snap internal binary if applicable
     snap_target = resolve_snap_internal_binary(raw_exe)
+    snap_env = {}
     if snap_target:
         cmd[0] = snap_target
+        p = Path(snap_target)
+        for parent in p.parents:
+            if parent.name == "current":
+                snap_env["SNAP"] = str(parent)
+                break
 
     # Resolve application specification
-    app_spec = spec or resolve_app_spec(cmd[0])
+    app_spec = spec or resolve_app_spec(raw_exe)
     app_name = app_spec.name
 
     # In-project persistent profile directory for this application/session
@@ -348,6 +343,7 @@ def prepare_command(
         "QT_ACCESSIBILITY": "1",
         "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1",
     }
+    env.update(snap_env)
     env.update(app_spec.env_overrides)
 
     # Ensure host X11 display does not intercept the window

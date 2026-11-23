@@ -46,14 +46,14 @@ EXTRACT_ELEMENTS_JS = """
             const y = Math.round(rect.top);
             const w = Math.round(rect.width);
             const h = Math.round(rect.height);
-            results.append ? results.push({
+            results.push({
                 id: id++,
                 tag: tag,
                 role: role,
                 name: text.slice(0, 80),
                 bbox: [x, y, w, h],
                 center: [Math.round(x + w / 2), Math.round(y + h / 2)]
-            }) : null;
+            });
         }
     }
     return results;

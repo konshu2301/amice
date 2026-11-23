@@ -302,7 +302,9 @@ def resolve_app_spec(exe_path: str) -> AppSpec:
 
     # 3. Dynamic runtime detection
     runtime = detect_runtime_from_binary(exe_path)
-    if runtime in (RuntimeType.CHROMIUM, RuntimeType.ELECTRON):
+    if runtime == RuntimeType.CHROMIUM:
+        return AppSpec(name=base_name, runtime=runtime, debug_protocol="cdp", supports_cdp=True)
+    elif runtime == RuntimeType.ELECTRON:
         return AppSpec(name=base_name, runtime=runtime, debug_protocol="atspi", supports_cdp=False)
     elif runtime == RuntimeType.QT:
         return AppSpec(name=base_name, runtime=runtime, debug_protocol="atspi", supports_cdp=False)

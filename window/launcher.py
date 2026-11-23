@@ -402,6 +402,7 @@ def prepare_command(
         "QT_ACCESSIBILITY": "1",
         "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1",
         "NO_AT_BRIDGE": "0",
+        "AT_SPI_BUS_ADDRESS": os.environ.get("AT_SPI_BUS_ADDRESS", f"unix:path=/run/user/{os.getuid()}/at-spi/bus_0"),
     }
     env.update(snap_env)
     env.update(app_spec.env_overrides)

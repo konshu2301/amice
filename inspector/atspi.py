@@ -65,12 +65,15 @@ class AtspiInspector:
             )
 
         # 1. Check if amice display bus is running and connect to it if not set
-        if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        if not bus_address:
             try:
                 from window.display import status
                 st = status()
-                if st.get("running") and st.get("bus", {}).get("address"):
-                    os.environ["DBUS_SESSION_BUS_ADDRESS"] = st["bus"]["address"]
+                if st.get("running"):
+                    if st.get("bus", {}).get("address"):
+                        os.environ["DBUS_SESSION_BUS_ADDRESS"] = st["bus"]["address"]
+                    if st.get("a11y", {}).get("address"):
+                        bus_address = st["a11y"]["address"]
             except Exception:
                 pass
 
@@ -79,9 +82,10 @@ class AtspiInspector:
             os.environ["AT_SPI_BUS_ADDRESS"] = bus_address
         elif not os.environ.get("AT_SPI_BUS_ADDRESS"):
             uid = os.getuid()
-            default_sock = f"/run/user/{uid}/at-spi/bus_0"
-            if os.path.exists(default_sock):
-                os.environ["AT_SPI_BUS_ADDRESS"] = f"unix:path={default_sock}"
+            for cand in [f"/run/user/{uid}/at-spi/bus_0", f"/run/user/{uid}/at-spi/bus"]:
+                if os.path.exists(cand):
+                    os.environ["AT_SPI_BUS_ADDRESS"] = f"unix:path={cand}"
+                    break
 
         Atspi.init()
 
@@ -107,10 +111,22 @@ class AtspiInspector:
         return apps
 
     def find_application(self, name_pattern: str) -> Optional[Any]:
-        """Find an application by name substring (case-insensitive)."""
+        """Find an application by exact name or substring (case-insensitive)."""
         desktop = self.get_desktop()
         pattern = name_pattern.lower()
         count = desktop.get_child_count()
+        # 1. Exact match first
+        for i in range(count):
+            child = desktop.get_child_at_index(i)
+            name = (child.get_name() or "").lower()
+            if pattern == name:
+                return child
+        # 2. Substring match (preferring apps with windows/children)
+        for i in range(count):
+            child = desktop.get_child_at_index(i)
+            name = (child.get_name() or "").lower()
+            if pattern in name and child.get_child_count() > 0:
+                return child
         for i in range(count):
             child = desktop.get_child_at_index(i)
             name = (child.get_name() or "").lower()
@@ -197,9 +213,15 @@ class AtspiInspector:
         app = self.find_application(app_name) if app_name else None
         if not app:
             desktop = self.get_desktop()
-            if desktop.get_child_count() == 0:
-                return []
-            app = desktop.get_child_at_index(0)
+            for i in range(desktop.get_child_count()):
+                child = desktop.get_child_at_index(i)
+                if child.get_child_count() > 0:
+                    app = child
+                    break
+            if not app:
+                if desktop.get_child_count() == 0:
+                    return []
+                app = desktop.get_child_at_index(0)
 
         results: List[Dict[str, Any]] = []
         element_id = 0
@@ -270,7 +292,9 @@ class AtspiInspector:
         """Find all elements matching a text query and/or role filter."""
         elements = self.dump_ui_tree(app_name=app_name, interactive_only=True)
         q = query.lower().strip()
-        matches = []
+        exact_matches = []
+        name_matches = []
+        desc_matches = []
         for el in elements:
             name = el["name"].lower()
             desc = el["description"].lower()
@@ -279,10 +303,14 @@ class AtspiInspector:
             if role and role.lower() not in el_role:
                 continue
 
-            if q in name or q in desc:
-                matches.append(el)
+            if q == name:
+                exact_matches.append(el)
+            elif q in name:
+                name_matches.append(el)
+            elif q in desc:
+                desc_matches.append(el)
 
-        return matches
+        return exact_matches + name_matches + desc_matches
 
     def find_element(
         self,

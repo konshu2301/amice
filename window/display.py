@@ -20,11 +20,13 @@ Key features:
 
 import json
 import os
+import re
+import shutil
 import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Any
 
 from window.launcher import (
     PROJECT_ROOT,
@@ -74,6 +76,38 @@ def start_display_bus() -> Dict[str, any]:
     return {"address": parts[0], "pid": int(parts[1])}
 
 
+def start_display_a11y(session_bus_address: str) -> Dict[str, Any]:
+    """Start at-spi-bus-launcher on the display's private session bus to bridge Qt & GTK UI trees."""
+    a11y_bin = shutil.which("at-spi-bus-launcher") or "/usr/libexec/at-spi-bus-launcher"
+    if not Path(a11y_bin).exists():
+        return {"pid": None, "address": None}
+
+    env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=session_bus_address)
+    proc = subprocess.Popen(
+        [a11y_bin, "--launch-immediately"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+    real_bus = None
+    for _ in range(30):
+        time.sleep(0.1)
+        r = subprocess.run(
+            ["dbus-send", "--session", "--dest=org.a11y.Bus", "--type=method_call", "--print-reply", "/org/a11y/bus", "org.a11y.Bus.GetAddress"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        m = re.search(r'string "([^"]+)"', r.stdout)
+        if m:
+            real_bus = m.group(1)
+            break
+
+    return {"pid": proc.pid, "address": real_bus}
+
+
 def start(command: Optional[List[str]] = None, session_id: Optional[str] = None) -> Dict:
     """
     Launch the amice nested Wayland compositor (cage) and run command.
@@ -100,14 +134,19 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
     agent_notifier = AgentNotifier(bus["address"], LOGS_DIR / "notifications.jsonl")
     notify_info = agent_notifier.start()
 
-    # 4. Prepare command and sandboxed environment (pointing to project storage)
+    # 4. Start private AT-SPI bus launcher so Qt and GTK applications export their accessibility trees
+    a11y_info = start_display_a11y(bus["address"])
+
+    # 5. Prepare command and sandboxed environment (pointing to project storage)
     argv, app_env, meta = prepare_command(default_cmd, session_id=session_id)
 
-    # 5. Cage environment connects to host compositor to create its top-level window
+    # 6. Cage environment connects to host compositor to create its top-level window
     cage_env = os.environ.copy()
     cage_env.update(app_env)
     cage_env["WAYLAND_DISPLAY"] = HOST_WAYLAND
     cage_env["DBUS_SESSION_BUS_ADDRESS"] = bus["address"]
+    if a11y_info.get("address"):
+        cage_env["AT_SPI_BUS_ADDRESS"] = a11y_info["address"]
     cage_env.pop("DISPLAY", None)
 
     cage_log = open(LOGS_DIR / "cage.out", "ab")
@@ -121,7 +160,7 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
         start_new_session=True
     )
 
-    # 6. Detect newly spawned nested Wayland socket (e.g. wayland-1)
+    # 7. Detect newly spawned nested Wayland socket (e.g. wayland-1)
     assigned_socket = None
     for _ in range(50):
         time.sleep(0.1)
@@ -147,6 +186,7 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
         "pid": proc.pid,
         "socket": assigned_socket,
         "bus": bus,
+        "a11y": a11y_info,
         "keyring": keyring_info,
         "notifier": notify_info,
         "apps": [argv],
@@ -196,6 +236,7 @@ def stop() -> Dict:
         data = json.loads(STATE_FILE.read_text())
         pid = data.get("pid")
         bus_pid = data.get("bus", {}).get("pid")
+        a11y_pid = data.get("a11y", {}).get("pid")
         keyring_pid = data.get("keyring", {}).get("pid")
         notifier_pid = data.get("notifier", {}).get("pid")
 
@@ -206,6 +247,13 @@ def stop() -> Dict:
                 time.sleep(0.3)
                 if is_pid_alive(pid):
                     os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+        # Kill AT-SPI bus launcher daemon
+        if a11y_pid and is_pid_alive(a11y_pid):
+            try:
+                os.kill(a11y_pid, signal.SIGTERM)
             except OSError:
                 pass
 

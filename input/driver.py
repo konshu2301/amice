@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -164,26 +164,30 @@ class WaylandInputDriver:
 
     def click_element(
         self,
-        query: str,
+        query: Union[str, Dict[str, Any]],
         role: Optional[str] = None,
         app_name: Optional[str] = None,
     ) -> Dict:
         """
         Locate a UI element semantically via the AT-SPI accessibility tree,
         move the pointer to its center, and click it.
+        Also accepts a previously located element dict with 'center'.
         """
-        from inspector.atspi import AtspiInspector
-        inspector = AtspiInspector()
-        elem = inspector.find_element(query, role=role, app_name=app_name)
-        if not elem:
-            raise LookupError(f"No UI element found matching query: '{query}' (role: {role})")
+        if isinstance(query, dict) and "center" in query:
+            elem = query
+        else:
+            from inspector.atspi import AtspiInspector
+            inspector = AtspiInspector()
+            elem = inspector.find_element(str(query), role=role, app_name=app_name)
+            if not elem:
+                raise LookupError(f"No UI element found matching query: '{query}' (role: {role})")
 
         cx, cy = elem["center"]
         self.click("left", cx, cy)
         return {
             "ok": True,
-            "element": elem["name"],
-            "role": elem["role"],
+            "element": elem.get("name", ""),
+            "role": elem.get("role", ""),
             "clicked_at": [cx, cy],
         }
 

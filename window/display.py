@@ -7,9 +7,10 @@ Key features:
      nested desktop window.
    - Assigns client apps inside it to its own nested Wayland socket (wayland-1).
 2. Private Session D-Bus & Dedicated Agent Keyring:
-   - Starts an independent dbus-daemon session so D-Bus single-instance apps (Brave, Code, Antigravity IDE)
-     stay inside the amice display instead of hijacking windows on the host desktop.
-   - Automatically initializes an in-project AgentKeyring (<project_root>/storage/keyrings/).
+   - Starts a daemonized session bus (--fork) so it remains running for the lifespan
+     of all applications in the display.
+   - Automatically initializes an in-project AgentKeyring (<project_root>/storage/keyrings/)
+     so apps like Claude Desktop, Brave, and Code have a fully functional GNOME Keyring.
 3. In-Project Persistent Storage:
    - State, profiles, and sessions live strictly inside <project_root>/storage/.
 4. Clean State & Cleanup:
@@ -57,39 +58,19 @@ def get_existing_sockets() -> set:
 
 
 def start_display_bus() -> Dict[str, any]:
-    """Start a private session D-Bus daemon for the display."""
+    """Start a private, persistent session D-Bus daemon for the display."""
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    bus_conf = LOGS_DIR / "session-bus.conf"
-    bus_conf.write_text(
-        '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"\n'
-        ' "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n'
-        '<busconfig>\n'
-        '  <type>session</type>\n'
-        '  <listen>unix:tmpdir=/tmp</listen>\n'
-        '  <standard_session_servicedirs/>\n'
-        '  <policy context="default">\n'
-        '    <allow send_destination="*"/>\n'
-        '    <allow receive_sender="*"/>\n'
-        '    <allow own="*"/>\n'
-        '  </policy>\n'
-        '</busconfig>\n'
+    r = subprocess.run(
+        ["dbus-daemon", "--session", "--fork", "--print-address=1", "--print-pid=1"],
+        capture_output=True,
+        text=True,
+        timeout=10
     )
+    parts = r.stdout.split()
+    if r.returncode != 0 or len(parts) < 2:
+        raise RuntimeError(f"Failed to start private display D-Bus session: {r.stderr}")
 
-    proc = subprocess.Popen(
-        ["dbus-daemon", f"--config-file={bus_conf}", "--print-address=1", "--print-pid=1"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True
-    )
-
-    address = proc.stdout.readline().strip()
-    pid_str = proc.stdout.readline().strip()
-
-    if not address or not pid_str:
-        proc.kill()
-        raise RuntimeError(f"Failed to start private display D-Bus session: {proc.stderr.read()}")
-
-    return {"address": address, "pid": int(pid_str)}
+    return {"address": parts[0], "pid": int(parts[1])}
 
 
 def start(command: Optional[List[str]] = None, session_id: Optional[str] = None) -> Dict:
@@ -107,7 +88,7 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
     default_cmd = command if command else ["gnome-terminal", "--wait"]
     existing_socks = get_existing_sockets()
 
-    # 1. Start private D-Bus session
+    # 1. Start private persistent D-Bus session
     bus = start_display_bus()
 
     # 2. Start dedicated in-project Agent Keyring daemon on the private bus
@@ -222,7 +203,7 @@ def stop() -> Dict:
         # Kill agent keyring daemon
         if keyring_pid and is_pid_alive(keyring_pid):
             try:
-                os.killpg(keyring_pid, signal.SIGTERM)
+                os.kill(keyring_pid, signal.SIGTERM)
             except OSError:
                 pass
 

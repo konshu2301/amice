@@ -35,6 +35,7 @@ from window.launcher import (
     prepare_command,
 )
 from window.keyring import AgentKeyring
+from window.notify import AgentNotifier
 
 
 RUN_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
@@ -95,10 +96,14 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
     agent_keyring = AgentKeyring(KEYRINGS_DIR, bus["address"])
     keyring_info = agent_keyring.start()
 
-    # 3. Prepare command and sandboxed environment (pointing to project storage)
+    # 3. Start headless notification daemon on the private bus to prevent xfce4-notifyd crashes
+    agent_notifier = AgentNotifier(bus["address"], LOGS_DIR / "notifications.jsonl")
+    notify_info = agent_notifier.start()
+
+    # 4. Prepare command and sandboxed environment (pointing to project storage)
     argv, app_env, meta = prepare_command(default_cmd, session_id=session_id)
 
-    # 4. Cage environment connects to host compositor to create its top-level window
+    # 5. Cage environment connects to host compositor to create its top-level window
     cage_env = os.environ.copy()
     cage_env.update(app_env)
     cage_env["WAYLAND_DISPLAY"] = HOST_WAYLAND
@@ -116,11 +121,12 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
         start_new_session=True
     )
 
-    # 5. Detect newly spawned nested Wayland socket (e.g. wayland-1)
+    # 6. Detect newly spawned nested Wayland socket (e.g. wayland-1)
     assigned_socket = None
     for _ in range(50):
         time.sleep(0.1)
         if proc.poll() is not None:
+            agent_notifier.stop()
             agent_keyring.stop()
             os.kill(bus["pid"], signal.SIGTERM)
             return {"ok": False, "error": f"cage exited immediately with code {proc.returncode}"}
@@ -132,6 +138,7 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
 
     if not assigned_socket:
         proc.kill()
+        agent_notifier.stop()
         agent_keyring.stop()
         os.kill(bus["pid"], signal.SIGTERM)
         return {"ok": False, "error": "Could not detect active Wayland socket for cage"}
@@ -141,6 +148,7 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
         "socket": assigned_socket,
         "bus": bus,
         "keyring": keyring_info,
+        "notifier": notify_info,
         "apps": [argv],
         "meta": [meta],
         "session_id": meta.get("session_id", "default"),
@@ -189,6 +197,7 @@ def stop() -> Dict:
         pid = data.get("pid")
         bus_pid = data.get("bus", {}).get("pid")
         keyring_pid = data.get("keyring", {}).get("pid")
+        notifier_pid = data.get("notifier", {}).get("pid")
 
         # Kill nested compositor process group
         if pid and is_pid_alive(pid):
@@ -197,6 +206,13 @@ def stop() -> Dict:
                 time.sleep(0.3)
                 if is_pid_alive(pid):
                     os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+        # Kill agent notification daemon
+        if notifier_pid and is_pid_alive(notifier_pid):
+            try:
+                os.kill(notifier_pid, signal.SIGTERM)
             except OSError:
                 pass
 

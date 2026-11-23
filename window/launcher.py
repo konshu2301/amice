@@ -381,6 +381,7 @@ def prepare_command(
             flags.extend([
                 f"--remote-debugging-port={port}",
                 "--remote-debugging-address=127.0.0.1",
+                "--remote-allow-origins=*",
                 "--no-first-run",
                 "--no-default-browser-check",
             ])

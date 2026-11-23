@@ -56,9 +56,15 @@ class UnifiedInspector:
         """Extract all interactive UI elements from the active application."""
         insp = self.get_inspector()
         if hasattr(insp, "dump_ui_tree"):
-            if isinstance(insp, AtspiInspector):
-                return insp.dump_ui_tree(app_name=app_name, interactive_only=interactive_only)
-            return insp.dump_ui_tree()
+            try:
+                if isinstance(insp, AtspiInspector):
+                    return insp.dump_ui_tree(app_name=app_name, interactive_only=interactive_only)
+                return insp.dump_ui_tree()
+            except Exception:
+                # Graceful fallback to AT-SPI if CDP fails (e.g. 403, disconnected)
+                if not self._atspi:
+                    self._atspi = AtspiInspector()
+                return self._atspi.dump_ui_tree(app_name=app_name, interactive_only=interactive_only)
         return []
 
     def find_element(
@@ -68,10 +74,8 @@ class UnifiedInspector:
         app_name: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Find best matching element by text and optional role."""
-        insp = self.get_inspector()
-        if isinstance(insp, AtspiInspector):
-            return insp.find_element(query, role=role, app_name=app_name)
-        return insp.find_element(query, role=role)
+        matches = self.find_elements(query, role=role, app_name=app_name)
+        return matches[0] if matches else None
 
     def find_elements(
         self,
@@ -81,9 +85,15 @@ class UnifiedInspector:
     ) -> List[Dict[str, Any]]:
         """Find all matching elements by text and optional role."""
         insp = self.get_inspector()
-        if isinstance(insp, AtspiInspector):
-            return insp.find_elements(query, role=role, app_name=app_name)
-        return insp.find_elements(query, role=role)
+        try:
+            if isinstance(insp, AtspiInspector):
+                return insp.find_elements(query, role=role, app_name=app_name)
+            return insp.find_elements(query, role=role)
+        except Exception:
+            # Fall back to AT-SPI
+            if not self._atspi:
+                self._atspi = AtspiInspector()
+            return self._atspi.find_elements(query, role=role, app_name=app_name)
 
 
 if __name__ == "__main__":

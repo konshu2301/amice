@@ -1,8 +1,8 @@
 """
 inspector.cdp - Chrome DevTools Protocol (CDP) UI/DOM Inspector for amice.
 
-Provides high-speed DOM inspection and coordinate extraction for Chromium-based
-applications that support remote debugging (Brave Browser, Google Chrome, VS Code, etc.).
+Provides high-speed DOM inspection and coordinate extraction for web and
+browser applications that expose a remote debugging port.
 """
 
 import json
@@ -174,6 +174,10 @@ EXTRACT_ELEMENTS_JS = """
                 else if (!el.getAttribute('role')) role = 'text';
             }
 
+            try {
+                el.setAttribute('data-amice-id', String(id));
+            } catch(e) {}
+
             results.push({
                 id: id++,
                 tag: tag,
@@ -213,6 +217,7 @@ class CdpInspector:
 
         self.port = port or 9222
         self.endpoint = f"http://127.0.0.1:{self.port}"
+        self._active_target_id: Optional[str] = None
 
     def get_targets(self) -> List[Dict[str, Any]]:
         """Fetch list of inspectable targets from CDP /json endpoint."""
@@ -221,11 +226,100 @@ class CdpInspector:
         with urllib.request.urlopen(req, timeout=3) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def get_primary_target(self) -> Optional[Dict[str, Any]]:
-        """Return the active page target."""
+    def list_tabs(self) -> List[Dict[str, Any]]:
+        """Return list of active browser tabs."""
         targets = self.get_targets()
         pages = [t for t in targets if t.get("type") == "page"]
-        return pages[0] if pages else (targets[0] if targets else None)
+        return [
+            {
+                "id": p.get("id"),
+                "title": p.get("title", ""),
+                "url": p.get("url", ""),
+                "active": p.get("id") == self._active_target_id if self._active_target_id else idx == 0,
+            }
+            for idx, p in enumerate(pages)
+        ]
+
+    def get_primary_target(self) -> Optional[Dict[str, Any]]:
+        """Return the active page target (or selected tab if active)."""
+        targets = self.get_targets()
+        pages = [t for t in targets if t.get("type") == "page"]
+        if not pages:
+            return targets[0] if targets else None
+
+        if self._active_target_id:
+            for p in pages:
+                if p.get("id") == self._active_target_id:
+                    return p
+
+        return pages[0]
+
+    def switch_tab(self, target_id: str) -> bool:
+        """Activate a browser tab by its target id."""
+        try:
+            url = f"{self.endpoint}/json/activate/{target_id}"
+            req = urllib.request.Request(url, headers={"User-Agent": "amice-cdp"})
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                self._active_target_id = target_id
+                return True
+        except Exception:
+            return False
+
+    def new_tab(self, url: str = "about:blank") -> Dict[str, Any]:
+        """Open a new browser tab with given URL."""
+        import urllib.parse
+        target_url = f"{self.endpoint}/json/new?{urllib.parse.quote(url)}"
+        req = urllib.request.Request(target_url, headers={"User-Agent": "amice-cdp"}, method="PUT")
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            tab = json.loads(resp.read().decode("utf-8"))
+            if tab.get("id"):
+                self._active_target_id = tab["id"]
+            return tab
+
+    def close_tab(self, target_id: Optional[str] = None) -> bool:
+        """Close specified tab (or active tab)."""
+        tid = target_id or self._active_target_id
+        if not tid:
+            primary = self.get_primary_target()
+            tid = primary.get("id") if primary else None
+        if not tid:
+            return False
+        try:
+            url = f"{self.endpoint}/json/close/{tid}"
+            req = urllib.request.Request(url, headers={"User-Agent": "amice-cdp"})
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                if self._active_target_id == tid:
+                    self._active_target_id = None
+                return True
+        except Exception:
+            return False
+
+    def scroll_into_view(self, element_id: int) -> Optional[List[int]]:
+        """Scroll DOM element into the center of the viewport and return updated center [cx, cy]."""
+        script = f"""
+        (() => {{
+            const el = document.querySelector('[data-amice-id="{element_id}"]') || document.querySelectorAll('*')[{element_id}];
+            if (el) {{
+                el.scrollIntoView({{behavior: 'instant', block: 'center', inline: 'center'}});
+                const r = el.getBoundingClientRect();
+                return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)];
+            }}
+            return null;
+        }})()
+        """
+        try:
+            new_center = self.evaluate(script)
+            return new_center if isinstance(new_center, list) and len(new_center) == 2 else None
+        except Exception:
+            return None
+
+    def navigate(self, url: str) -> bool:
+        """Navigate active page to URL."""
+        try:
+            self.evaluate(f"window.location.href = {json.dumps(url)};")
+            return True
+        except Exception:
+            return False
 
     def evaluate(self, script: str, target_ws_url: Optional[str] = None) -> Any:
         """Execute a JavaScript expression via WebSocket CDP Runtime.evaluate."""

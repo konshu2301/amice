@@ -9,6 +9,7 @@ Exposes tools for the agent to:
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -34,7 +35,7 @@ private D-Bus session, and separate profiles stored under <project_root>/storage
 
 Agent Workflow:
 1. Check display status: display_status()
-2. Launch target app: display_launch("claude-desktop") or display_launch("brave")
+2. Launch target app: display_launch("<app_name>")
 3. Inspect UI elements: display_elements(query="...")
 4. Interact semantically: display_insta_click(name="...", text="...")
 5. Direct input if needed: display_click(x, y), display_type("..."), display_key("...")
@@ -76,14 +77,26 @@ def display_launch(command: str) -> Dict[str, Any]:
         return display.start(command=cmd)
     
     # If display is already running, spawn the app in the existing display environment
-    from window.launcher import prepare_command
+    from window.launcher import prepare_command, resolve_snap_internal_binary
     argv, env, meta = prepare_command(cmd)
     cage_env = os.environ.copy()
     cage_env.update(env)
     cage_env["WAYLAND_DISPLAY"] = st.get("socket", "wayland-1")
-    if st.get("bus", {}).get("address"):
-        cage_env["DBUS_SESSION_BUS_ADDRESS"] = st["bus"]["address"]
 
+    is_snap = (
+        bool(resolve_snap_internal_binary(cmd[0]))
+        or bool(resolve_snap_internal_binary(argv[0]))
+        or ("/snap/" in argv[0])
+    )
+    if not is_snap:
+        if st.get("bus", {}).get("address"):
+            cage_env["DBUS_SESSION_BUS_ADDRESS"] = st["bus"]["address"]
+        if st.get("a11y", {}).get("address"):
+            cage_env["AT_SPI_BUS_ADDRESS"] = st["a11y"]["address"]
+    else:
+        cage_env["AT_SPI_BUS_ADDRESS"] = f"unix:path=/run/user/{os.getuid()}/at-spi/bus_0"
+
+    cage_env.pop("DISPLAY", None)
     proc = subprocess.Popen(argv, env=cage_env, start_new_session=True)
     return {
         "ok": True,
@@ -148,6 +161,15 @@ def display_insta_click(
         return {"ok": False, "error": f"Element '{name}' not found in active application"}
 
     target = matches[min(nth, len(matches) - 1)]
+
+    # If element is offscreen, auto-scroll it into view before clicking
+    if target.get("in_viewport") is False:
+        try:
+            inspector.scroll_into_view(target)
+            time.sleep(0.05)
+        except Exception:
+            pass
+
     cx, cy = target["center"]
 
     if action == "click":
@@ -176,6 +198,68 @@ def display_insta_click(
         "action": action,
         "clicked_at": [cx, cy]
     }
+
+
+def display_scroll(dy: int = 10, dx: int = 0) -> Dict[str, Any]:
+    """Scroll vertically (dy, positive=down, negative=up) or horizontally (dx)."""
+    driver = _get_driver()
+    driver.scroll(dy=dy, dx=dx)
+    return {"ok": True, "scrolled": {"dy": dy, "dx": dx}}
+
+
+def display_screenshot(output_path: str = "") -> Dict[str, Any]:
+    """
+    Capture a screenshot of the amice nested Wayland display.
+    Saves to output_path or defaults to <project_root>/storage/logs/screenshot.png.
+    """
+    st = display.status()
+    if not st.get("running"):
+        return {"ok": False, "error": "Display is not running"}
+
+    from window.launcher import STORAGE_DIR
+    target_path = Path(output_path) if output_path else (STORAGE_DIR / "logs" / "screenshot.png")
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+
+    socket = st.get("socket", "wayland-1")
+    env = os.environ.copy()
+    env["WAYLAND_DISPLAY"] = socket
+
+    grim_bin = shutil.which("grim") or "grim"
+    try:
+        subprocess.run([grim_bin, str(target_path)], env=env, check=True, capture_output=True)
+        return {"ok": True, "path": str(target_path), "size": target_path.stat().st_size}
+    except Exception as e:
+        return {"ok": False, "error": f"Screenshot failed via grim: {e}"}
+
+
+def display_tabs(
+    action: str = "list",
+    target_id: str = "",
+    url: str = ""
+) -> Dict[str, Any]:
+    """
+    Manage browser tabs for CDP-enabled browser applications.
+    Actions: 'list', 'switch', 'new', 'close', 'navigate'.
+    """
+    inspector = _get_inspector()
+    if action == "list":
+        return {"ok": True, "tabs": inspector.list_tabs()}
+    elif action == "switch":
+        ok = inspector.switch_tab(target_id)
+        return {"ok": ok, "target_id": target_id}
+    elif action == "new":
+        tab = inspector.new_tab(url or "about:blank")
+        return {"ok": True, "tab": tab}
+    elif action == "close":
+        ok = inspector.close_tab(target_id or None)
+        return {"ok": ok, "target_id": target_id}
+    elif action == "navigate":
+        if not url:
+            return {"ok": False, "error": "Missing url argument"}
+        ok = inspector.navigate(url)
+        return {"ok": ok, "navigated_to": url}
+    else:
+        return {"ok": False, "error": f"Unknown tab action '{action}'"}
 
 
 def display_type(text: str) -> Dict[str, Any]:
@@ -281,6 +365,9 @@ if mcp:
     mcp.tool()(display_stop)
     mcp.tool()(display_elements)
     mcp.tool()(display_insta_click)
+    mcp.tool()(display_scroll)
+    mcp.tool()(display_screenshot)
+    mcp.tool()(display_tabs)
     mcp.tool()(display_type)
     mcp.tool()(display_key)
     mcp.tool()(display_click)

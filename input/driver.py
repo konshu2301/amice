@@ -182,6 +182,16 @@ class WaylandInputDriver:
             if not elem:
                 raise LookupError(f"No UI element found matching query: '{query}' (role: {role})")
 
+        # If element is marked offscreen, scroll it into view before clicking
+        if elem.get("in_viewport") is False:
+            try:
+                from inspector.unified import UnifiedInspector
+                u = UnifiedInspector()
+                u.scroll_into_view(elem)
+                time.sleep(0.05)
+            except Exception:
+                pass
+
         cx, cy = elem["center"]
         self.click("left", cx, cy)
         return {

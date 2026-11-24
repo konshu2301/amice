@@ -2,9 +2,8 @@
 inspector.unified - Unified UI Inspector interface for amice.
 
 Dynamically routes inspection queries to the appropriate engine:
-- CdpInspector: for Chromium/browser apps with an exposed CDP port.
-- AtspiInspector: universal Linux accessibility inspector for all apps (Claude Desktop,
-  Antigravity IDE, Cline, native GTK/Qt applications).
+- CdpInspector: for browser and web applications with an exposed CDP port.
+- AtspiInspector: universal Linux accessibility inspector for native GTK, Qt, Gecko, and Electron applications.
 """
 
 from typing import Any, Dict, List, Optional
@@ -52,20 +51,75 @@ class UnifiedInspector:
         self,
         app_name: Optional[str] = None,
         interactive_only: bool = True,
+        in_viewport_only: bool = False,
     ) -> List[Dict[str, Any]]:
         """Extract all interactive UI elements from the active application."""
         insp = self.get_inspector()
+        items = []
         if hasattr(insp, "dump_ui_tree"):
             try:
                 if isinstance(insp, AtspiInspector):
-                    return insp.dump_ui_tree(app_name=app_name, interactive_only=interactive_only)
-                return insp.dump_ui_tree()
+                    items = insp.dump_ui_tree(app_name=app_name, interactive_only=interactive_only)
+                else:
+                    items = insp.dump_ui_tree()
             except Exception:
                 # Graceful fallback to AT-SPI if CDP fails (e.g. 403, disconnected)
                 if not self._atspi:
                     self._atspi = AtspiInspector()
-                return self._atspi.dump_ui_tree(app_name=app_name, interactive_only=interactive_only)
+                items = self._atspi.dump_ui_tree(app_name=app_name, interactive_only=interactive_only)
+
+        if in_viewport_only:
+            items = [it for it in items if it.get("in_viewport", True)]
+        return items
+
+    def scroll_into_view(self, element: Dict[str, Any]) -> Optional[List[int]]:
+        """
+        Scroll an element into the center of the viewport and update its center.
+        Works across CDP browsers and scrolls AT-SPI applications.
+        """
+        insp = self.get_inspector()
+        if hasattr(insp, "scroll_into_view") and "id" in element:
+            new_center = insp.scroll_into_view(element["id"])
+            if new_center:
+                element["center"] = new_center
+                element["in_viewport"] = True
+                return new_center
+        return element.get("center")
+
+    def list_tabs(self) -> List[Dict[str, Any]]:
+        """List active browser tabs if the running app supports CDP."""
+        insp = self.get_inspector()
+        if hasattr(insp, "list_tabs"):
+            return insp.list_tabs()
         return []
+
+    def switch_tab(self, target_id: str) -> bool:
+        """Switch active browser tab if supported."""
+        insp = self.get_inspector()
+        if hasattr(insp, "switch_tab"):
+            return insp.switch_tab(target_id)
+        return False
+
+    def new_tab(self, url: str = "about:blank") -> Dict[str, Any]:
+        """Open a new browser tab if supported."""
+        insp = self.get_inspector()
+        if hasattr(insp, "new_tab"):
+            return insp.new_tab(url)
+        return {"ok": False, "error": "Not supported on current application"}
+
+    def close_tab(self, target_id: Optional[str] = None) -> bool:
+        """Close specified browser tab if supported."""
+        insp = self.get_inspector()
+        if hasattr(insp, "close_tab"):
+            return insp.close_tab(target_id)
+        return False
+
+    def navigate(self, url: str) -> bool:
+        """Navigate active browser page to URL."""
+        insp = self.get_inspector()
+        if hasattr(insp, "navigate"):
+            return insp.navigate(url)
+        return False
 
     def find_element(
         self,

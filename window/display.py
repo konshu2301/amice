@@ -10,7 +10,7 @@ Key features:
    - Starts a daemonized session bus (--fork) so it remains running for the lifespan
      of all applications in the display.
    - Automatically initializes an in-project AgentKeyring (<project_root>/storage/keyrings/)
-     so apps like Claude Desktop, Brave, and Code have a fully functional GNOME Keyring.
+     so running applications have a fully functional SecretService / GNOME Keyring.
 3. In-Project Persistent Storage:
    - State, profiles, and sessions live strictly inside <project_root>/storage/.
 4. Clean State & Cleanup:
@@ -152,7 +152,11 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
     cage_env = os.environ.copy()
     cage_env.update(app_env)
     cage_env["WAYLAND_DISPLAY"] = HOST_WAYLAND
-    is_snap = bool(resolve_snap_internal_binary(default_cmd[0]))
+    is_snap = (
+        bool(resolve_snap_internal_binary(default_cmd[0]))
+        or bool(resolve_snap_internal_binary(argv[0]))
+        or ("/snap/" in argv[0])
+    )
     if not is_snap:
         cage_env["DBUS_SESSION_BUS_ADDRESS"] = bus["address"]
         if a11y_info.get("address"):

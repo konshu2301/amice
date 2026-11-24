@@ -4,7 +4,7 @@ window.notify - Lightweight, headless notification daemon for the amice isolated
 Purpose:
 1. Prevents desktop notification daemons (like xfce4-notifyd, mako, dunst) from
    launching inside cage and crashing due to missing wlr-layer-shell protocol.
-2. Satisfies app expectations (Claude Desktop, Chrome, Slack, etc.) by implementing
+2. Satisfies desktop application expectations by implementing
    the standard org.freedesktop.Notifications D-Bus interface.
 3. Logs all notifications to <project_root>/storage/logs/notifications.jsonl so the
    agent can inspect and assert on notifications programmatically.

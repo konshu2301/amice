@@ -2,8 +2,7 @@
 inspector.atspi - Linux Accessibility (AT-SPI2) UI Inspector for amice.
 
 Provides universal UI element detection, coordinate extraction, and hierarchy
-inspection across native Linux, GTK, Qt, and Electron applications (including
-applications that restrict or disable Chrome DevTools Protocol, such as Claude Desktop).
+inspection across native Linux, GTK, Qt, Gecko, and Electron applications.
 """
 
 import json
@@ -68,12 +67,21 @@ class AtspiInspector:
         if not bus_address:
             try:
                 from window.display import status
+                from window.launcher import resolve_snap_internal_binary
                 st = status()
                 if st.get("running"):
-                    if st.get("bus", {}).get("address"):
+                    apps = st.get("apps", [[]])
+                    is_snap = False
+                    if apps and apps[0]:
+                        is_snap = bool(resolve_snap_internal_binary(apps[0][0]))
+
+                    if not is_snap and st.get("bus", {}).get("address"):
                         os.environ["DBUS_SESSION_BUS_ADDRESS"] = st["bus"]["address"]
-                    if st.get("a11y", {}).get("address"):
-                        bus_address = st["a11y"]["address"]
+                        if st.get("a11y", {}).get("address"):
+                            bus_address = st["a11y"]["address"]
+                    else:
+                        uid = os.getuid()
+                        bus_address = f"unix:path=/run/user/{uid}/at-spi/bus_0"
             except Exception:
                 pass
 

@@ -23,7 +23,6 @@ import os
 import re
 import shutil
 import socket
-import subprocess
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -34,7 +33,6 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STORAGE_DIR = PROJECT_ROOT / "storage"
 PROFILES_DIR = STORAGE_DIR / "profiles"
-SESSIONS_DIR = STORAGE_DIR / "sessions"
 KEYRINGS_DIR = STORAGE_DIR / "keyrings"
 
 
@@ -101,34 +99,8 @@ def load_app_registry() -> Dict[str, AppSpec]:
 APP_REGISTRY: Dict[str, AppSpec] = load_app_registry()
 
 
-def register_app(name: str, spec: AppSpec, persist: bool = False):
-    """
-    Dynamically register or customize an application profile.
-    If persist=True, saves the profile to storage/apps.json.
-    """
-    APP_REGISTRY[name.lower()] = spec
-    if persist:
-        USER_APPS_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        current = {}
-        if USER_APPS_CONFIG_FILE.exists():
-            try:
-                current = json.loads(USER_APPS_CONFIG_FILE.read_text(encoding="utf-8"))
-            except Exception:
-                current = {}
-        current[name.lower()] = {
-            "runtime": spec.runtime.value,
-            "debug_protocol": spec.debug_protocol,
-            "supports_cdp": spec.supports_cdp,
-            "user_data_subdir": spec.user_data_subdir,
-            "default_flags": spec.default_flags,
-            "env_overrides": spec.env_overrides
-        }
-        USER_APPS_CONFIG_FILE.write_text(json.dumps(current, indent=2), encoding="utf-8")
-
-
 def ensure_storage_dirs():
     PROFILES_DIR.mkdir(parents=True, exist_ok=True)
-    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
     KEYRINGS_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -147,58 +119,45 @@ def find_free_port(start_port: int = 9222, max_tries: int = 100, excluded: Optio
     raise RuntimeError(f"No free TCP port available in range {start_port}-{start_port + max_tries}")
 
 
-def unwrap_executable(cmd_name: str) -> Tuple[str, Optional[str]]:
-    """
-    Universally unwrap packaged application commands (Snaps, shell wrappers, desktop scripts)
-    to their real underlying executable binary to bypass containerization/tracking crashes
-    and ensure seamless connection to the private D-Bus bus, AgentKeyring, and profiles.
-    Returns: (real_executable_path, snap_dir_or_None)
-    """
-    p = shutil.which(cmd_name) or cmd_name
-    orig_path = Path(p)
-    app_base = orig_path.name
-    path = orig_path.resolve() if orig_path.is_absolute() or shutil.which(cmd_name) else orig_path
-
-    snap_dir = None
-    for par in [path] + list(path.parents):
+def _find_snap_dir(cmd_name: str, resolved_path: Path) -> Optional[Path]:
+    """Locate the unpacked /snap/<name>/current directory for a command, if packaged as a Snap."""
+    for par in [resolved_path] + list(resolved_path.parents):
         if (par / "meta/snap.yaml").exists():
-            snap_dir = par
-            break
+            return par
 
-    if not snap_dir:
-        stem = app_base.split("-")[0].split("_")[0]
-        for cand_name in [app_base, path.name, stem]:
-            cand = Path("/snap") / cand_name / "current"
-            if (cand / "meta/snap.yaml").exists():
-                snap_dir = cand
-                break
+    app_base = Path(shutil.which(cmd_name) or cmd_name).name
+    stem = app_base.split("-")[0].split("_")[0]
+    for cand_name in (app_base, resolved_path.name, stem):
+        cand = Path("/snap") / cand_name / "current"
+        if (cand / "meta/snap.yaml").exists():
+            return cand
+    return None
 
-    if snap_dir:
-        snap_yaml = snap_dir / "meta/snap.yaml"
-        try:
-            yt = snap_yaml.read_text(errors="ignore")
-            s_name = snap_dir.name if snap_dir.name != "current" else snap_dir.parent.name
-            m = re.search(rf"(?m)^  {re.escape(s_name)}:\n(?:    .*\n)*?    command: (.+)$", yt)
-            if not m:
-                m = re.search(r"(?m)^    command: (.+)$", yt)
-            if m:
-                c_line = m.group(1).strip()
-                tokens = c_line.split()
-                for token in reversed(tokens):
-                    if "$SNAP/" in token or "${SNAP}/" in token:
-                        rel = token.replace("$SNAP/", "").replace("${SNAP}/", "").strip("\"'")
-                        t = snap_dir / rel.lstrip("/")
-                        if t.exists():
-                            path = t
-                            break
-                    else:
-                        t = snap_dir / token.strip("\"'").lstrip("/")
-                        if t.exists():
-                            path = t
-                            break
-        except Exception:
-            pass
 
+def _resolve_snap_entrypoint(snap_dir: Path, fallback: Path) -> Path:
+    """Resolve the entrypoint command declared in snap.yaml for runtime inspection."""
+    snap_yaml = snap_dir / "meta/snap.yaml"
+    try:
+        yt = snap_yaml.read_text(errors="ignore")
+        s_name = snap_dir.name if snap_dir.name != "current" else snap_dir.parent.name
+        m = re.search(rf"(?m)^  {re.escape(s_name)}:\n(?:    .*\n)*?    command: (.+)$", yt)
+        if not m:
+            m = re.search(r"(?m)^    command: (.+)$", yt)
+        if not m:
+            return fallback
+
+        for token in reversed(m.group(1).strip().split()):
+            cleaned = token.replace("$SNAP/", "").replace("${SNAP}/", "").strip("\"'").lstrip("/")
+            candidate = snap_dir / cleaned
+            if candidate.exists():
+                return candidate
+    except Exception:
+        pass
+    return fallback
+
+
+def _unwrap_shell_script(path: Path, snap_dir: Optional[Path]) -> Path:
+    """Follow '#!' shell wrapper scripts to their underlying binary for runtime detection."""
     for _ in range(5):
         if not path.is_file():
             break
@@ -208,67 +167,68 @@ def unwrap_executable(cmd_name: str) -> Tuple[str, Optional[str]]:
                 if not first.startswith("#!"):
                     break
                 lines = [first] + f.readlines(65536)
-
-            vars_dict = {
-                "SNAP": str(snap_dir) if snap_dir else "",
-                "HERE": str(path.parent),
-                "DIR": str(path.parent),
-            }
-            for line in lines:
-                m_var = re.match(r'^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=["\']?(.*?)["\']?$', line.strip())
-                if m_var:
-                    k, v = m_var.groups()
-                    if "`" not in v and "$(" not in v:
-                        for vk, vv in vars_dict.items():
-                            v = v.replace(f"${vk}", vv).replace(f"${{{vk}}}", vv)
-                        vars_dict[k] = v
-
-            found = None
-            for line in lines:
-                line_s = line.strip()
-                if not line_s or line_s.startswith("#"):
-                    continue
-                # Skip shell I/O redirection commands (e.g. 'exec < /dev/null', 'exec 2> ...')
-                if re.search(r'^\s*exec\s+\d*[<>]', line):
-                    continue
-                m_exec = re.search(r'^\s*exec\s+(?:-[a-zA-Z]+\s+\S+\s+)?([^\s;<>&]+)', line)
-                if m_exec:
-                    found = m_exec.group(1).strip("\"'")
-                    break
-                m_bin = re.search(r'([\"\'\$\w\.\-\/]+(?:-bin|\.bin|\.real|\.elf|\.x86_64)[\"\'\$\w\.\-\/]*)', line)
-                if m_bin:
-                    found = m_bin.group(1).strip("\"'")
-                    break
-                m_here = re.search(r'(\$HERE/[^\s"\'\)]+)', line)
-                if m_here:
-                    found = m_here.group(1).strip("\"'")
-                    break
-
-            if found:
-                for vk, vv in vars_dict.items():
-                    found = found.replace(f"${vk}", vv).replace(f"${{{vk}}}", vv)
-                cand_p = Path(found)
-                if not cand_p.is_absolute():
-                    cand_p = (path.parent / found).resolve()
-                if cand_p.exists() and cand_p != path:
-                    path = cand_p
-                else:
-                    break
-            else:
-                break
         except Exception:
             break
 
-    return str(path), str(snap_dir) if snap_dir else None
+        vars_dict = {
+            "SNAP": str(snap_dir) if snap_dir else "",
+            "HERE": str(path.parent),
+            "DIR": str(path.parent),
+        }
+        for line in lines:
+            m_var = re.match(r'^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=["\']?(.*?)["\']?$', line.strip())
+            if m_var:
+                k, v = m_var.groups()
+                if "`" not in v and "$(" not in v:
+                    for vk, vv in vars_dict.items():
+                        v = v.replace(f"${vk}", vv).replace(f"${{{vk}}}", vv)
+                    vars_dict[k] = v
+
+        found = None
+        for line in lines:
+            line_s = line.strip()
+            if not line_s or line_s.startswith("#"):
+                continue
+            if re.search(r'^\s*exec\s+\d*[<>]', line):
+                continue
+            for pattern in (
+                r'^\s*exec\s+(?:-[a-zA-Z]+\s+\S+\s+)?([^\s;<>&]+)',
+                r'([\"\'\$\w\.\-\/]+(?:-bin|\.bin|\.real|\.elf|\.x86_64)[\"\'\$\w\.\-\/]*)',
+                r'(\$HERE/[^\s"\'\)]+)',
+            ):
+                m_target = re.search(pattern, line)
+                if m_target:
+                    found = m_target.group(1).strip("\"'")
+                    break
+            if found:
+                break
+
+        if not found:
+            break
+        for vk, vv in vars_dict.items():
+            found = found.replace(f"${vk}", vv).replace(f"${{{vk}}}", vv)
+        cand_p = Path(found)
+        if not cand_p.is_absolute():
+            cand_p = (path.parent / found).resolve()
+        if not cand_p.exists() or cand_p == path:
+            break
+        path = cand_p
+    return path
 
 
-def resolve_snap_internal_binary(cmd_name: str) -> Optional[str]:
+def unwrap_executable(cmd_name: str) -> str:
     """
-    If an app is packaged via Snap, resolve its unwrapped binary inside
-    /snap/<name>/current/ for dynamic runtime inspection.
+    Resolve packaged launchers (Snap commands, shell wrapper scripts) to their
+    underlying executable binary for static runtime/ELF inspection (read-only).
     """
-    real_path, snap_dir = unwrap_executable(cmd_name)
-    return real_path if snap_dir else None
+    p = shutil.which(cmd_name) or cmd_name
+    orig_path = Path(p)
+    path = orig_path.resolve() if orig_path.is_absolute() or shutil.which(cmd_name) else orig_path
+
+    snap_dir = _find_snap_dir(cmd_name, path)
+    if snap_dir:
+        path = _resolve_snap_entrypoint(snap_dir, path)
+    return str(_unwrap_shell_script(path, snap_dir))
 
 
 def is_snap_command(cmd_name: str) -> bool:
@@ -278,14 +238,14 @@ def is_snap_command(cmd_name: str) -> bool:
     p = shutil.which(cmd_name) or cmd_name
     if "/snap/" in str(p) or "/snap/" in str(cmd_name):
         return True
+    resolved = Path(p)
     try:
         resolved = Path(p).resolve()
         if resolved.name == "snap" or str(resolved) == "/usr/bin/snap":
             return True
     except Exception:
         pass
-    _, snap_dir = unwrap_executable(cmd_name)
-    return bool(snap_dir)
+    return _find_snap_dir(cmd_name, resolved) is not None
 
 
 def is_flatpak_command(cmd_name: str) -> bool:
@@ -582,7 +542,7 @@ def resolve_desktop_entry(name_query: str) -> Optional[List[str]]:
 def detect_runtime_from_binary(exe_path: str) -> RuntimeType:
     """Dynamically inspect an executable file to determine its runtime family."""
     try:
-        real_exe, _ = unwrap_executable(exe_path)
+        real_exe = unwrap_executable(exe_path)
         path = Path(real_exe).resolve() if Path(real_exe).exists() else Path(real_exe)
 
         parent = path.parent
@@ -686,12 +646,28 @@ def resolve_app_spec(exe_path: str) -> AppSpec:
         return AppSpec(name=base_name, runtime=RuntimeType.GENERIC, debug_protocol="atspi")
 
 
+def resolve_host_dbus_address(explicit: Optional[str] = None) -> str:
+    """Return the user's systemd session D-Bus address without substituting a private temp bus."""
+    if explicit:
+        return explicit
+    host_env = os.environ.get("AMICE_HOST_DBUS_ADDRESS")
+    if host_env and "/tmp/dbus-" not in host_env:
+        return host_env
+    session_env = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    if session_env and "/tmp/dbus-" not in session_env:
+        return session_env
+    return f"unix:path=/run/user/{os.getuid()}/bus"
+
+
 def prepare_command(
     cmd: List[str],
-    wayland_socket: str = "wayland-1",
+    wayland_socket: Optional[str] = None,
     used_ports: Optional[Set[int]] = None,
     session_id: Optional[str] = None,
     spec: Optional[AppSpec] = None,
+    host_bus: Optional[str] = None,
+    private_bus: Optional[str] = None,
+    private_a11y: Optional[str] = None,
 ) -> Tuple[List[str], Dict[str, str], Dict]:
     """
     Sanitize and configure command arguments and environment for safe sandboxed execution.
@@ -727,11 +703,12 @@ def prepare_command(
     if is_flatpak:
         cmd = [tok for tok in cmd if not tok.startswith("@@")]
 
-    real_exe, _ = unwrap_executable(raw_exe)
+    real_exe = unwrap_executable(raw_exe)
     raw_name = Path(raw_exe).name.lower()
     unwrapped_name = Path(real_exe).name.lower()
 
     active_ctx = _get_active_display_context()
+    resolved_socket = wayland_socket or active_ctx.get("socket") or os.environ.get("WAYLAND_DISPLAY") or "wayland-1"
     used_ports = set(used_ports or set())
     for m in active_ctx.get("meta", []):
         if isinstance(m, dict) and m.get("debug_port"):
@@ -771,14 +748,22 @@ def prepare_command(
     else:
         user_data_path = profile_dir
 
-    host_bus = os.environ.get("AMICE_HOST_DBUS_ADDRESS") or f"unix:path=/run/user/{os.getuid()}/bus"
-    private_bus = os.environ.get("AMICE_PRIVATE_DBUS_ADDRESS") or active_ctx.get("bus", {}).get("address", "")
+    resolved_host_bus = resolve_host_dbus_address(host_bus)
+    resolved_private_bus = (
+        private_bus
+        or os.environ.get("AMICE_PRIVATE_DBUS_ADDRESS")
+        or active_ctx.get("bus", {}).get("address", "")
+    )
     host_a11y = f"unix:path=/run/user/{os.getuid()}/at-spi/bus_0"
-    private_a11y = os.environ.get("AMICE_PRIVATE_A11Y_ADDRESS") or active_ctx.get("a11y", {}).get("address", "")
+    resolved_private_a11y = (
+        private_a11y
+        or os.environ.get("AMICE_PRIVATE_A11Y_ADDRESS")
+        or active_ctx.get("a11y", {}).get("address", "")
+    )
 
     # Base sandboxed environment
     env = {
-        "WAYLAND_DISPLAY": wayland_socket,
+        "WAYLAND_DISPLAY": resolved_socket,
         "XDG_SESSION_TYPE": "wayland",
         "GDK_BACKEND": "wayland",
         "QT_QPA_PLATFORM": "wayland",
@@ -798,15 +783,15 @@ def prepare_command(
         "QT_ACCESSIBILITY": "1",
         "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1",
         "NO_AT_BRIDGE": "0",
-        "AT_SPI_BUS_ADDRESS": host_a11y if (is_snap or is_flatpak) else (private_a11y or host_a11y),
+        "AT_SPI_BUS_ADDRESS": host_a11y if (is_snap or is_flatpak) else (resolved_private_a11y or host_a11y),
     }
 
     # Confined Snap/Flatpak launchers must reach org.freedesktop.systemd1 on the user bus;
     # all other apps route strictly through amice's isolated private bus & AgentKeyring.
     if is_snap or is_flatpak:
-        env["DBUS_SESSION_BUS_ADDRESS"] = host_bus
-    elif private_bus:
-        env["DBUS_SESSION_BUS_ADDRESS"] = private_bus
+        env["DBUS_SESSION_BUS_ADDRESS"] = resolved_host_bus
+    elif resolved_private_bus:
+        env["DBUS_SESSION_BUS_ADDRESS"] = resolved_private_bus
 
     env.update(app_spec.env_overrides)
 

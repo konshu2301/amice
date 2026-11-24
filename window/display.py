@@ -30,12 +30,11 @@ from pathlib import Path
 from typing import Dict, List, Optional, Any
 
 from window.launcher import (
-    PROJECT_ROOT,
     STORAGE_DIR,
-    SESSIONS_DIR,
     KEYRINGS_DIR,
     ensure_storage_dirs,
     prepare_command,
+    resolve_host_dbus_address,
 )
 from window.keyring import AgentKeyring
 from window.notify import AgentNotifier
@@ -148,12 +147,17 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
     # 4. Start private AT-SPI bus launcher so Qt and GTK applications export their accessibility trees
     a11y_info = start_display_a11y(bus["address"])
 
-    # 5. Prepare command and sandboxed environment (pointing to project storage)
-    host_bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS") or f"unix:path=/run/user/{os.getuid()}/bus"
-    host_a11y = f"unix:path=/run/user/{os.getuid()}/at-spi/bus_0"
-    argv, app_env, meta = prepare_command(default_cmd, session_id=session_id)
+    # 5. Prepare command and sandboxed environment (routing D-Bus & AT-SPI via prepare_command)
+    host_bus = resolve_host_dbus_address()
+    argv, app_env, meta = prepare_command(
+        default_cmd,
+        session_id=session_id,
+        host_bus=host_bus,
+        private_bus=bus["address"],
+        private_a11y=a11y_info.get("address"),
+    )
 
-    # 6. Cage environment connects to host compositor to create its top-level window
+    # 6. Cage environment connects to host compositor while exposing bus addresses to window.shell
     cage_env = os.environ.copy()
     cage_env.update(app_env)
     cage_env["WAYLAND_DISPLAY"] = HOST_WAYLAND
@@ -161,28 +165,17 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
     cage_env["AMICE_PRIVATE_DBUS_ADDRESS"] = bus["address"]
     if a11y_info.get("address"):
         cage_env["AMICE_PRIVATE_A11Y_ADDRESS"] = a11y_info["address"]
-
-    if meta.get("is_snap") or meta.get("is_flatpak"):
-        cage_env["DBUS_SESSION_BUS_ADDRESS"] = host_bus
-        cage_env["AT_SPI_BUS_ADDRESS"] = host_a11y
-    else:
-        cage_env["DBUS_SESSION_BUS_ADDRESS"] = bus["address"]
-        if a11y_info.get("address"):
-            cage_env["AT_SPI_BUS_ADDRESS"] = a11y_info["address"]
-        else:
-            cage_env["AT_SPI_BUS_ADDRESS"] = host_a11y
     cage_env.pop("DISPLAY", None)
 
-    cage_log = open(LOGS_DIR / "cage.out", "ab")
     cage_cmd = ["cage", "--"] + argv
-
-    proc = subprocess.Popen(
-        cage_cmd,
-        env=cage_env,
-        stdout=cage_log,
-        stderr=cage_log,
-        start_new_session=True
-    )
+    with open(LOGS_DIR / "cage.out", "ab") as cage_log:
+        proc = subprocess.Popen(
+            cage_cmd,
+            env=cage_env,
+            stdout=cage_log,
+            stderr=cage_log,
+            start_new_session=True,
+        )
 
     # 7. Detect newly spawned nested Wayland socket (e.g. wayland-1)
     assigned_socket = None
@@ -191,7 +184,7 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
         if proc.poll() is not None:
             agent_notifier.stop()
             agent_keyring.stop()
-            os.kill(bus["pid"], signal.SIGTERM)
+            _cleanup_daemons(a11y_info.get("pid"), bus["pid"])
             return {"ok": False, "error": f"cage exited immediately with code {proc.returncode}"}
 
         new_socks = get_existing_sockets() - existing_socks - {HOST_WAYLAND}
@@ -203,7 +196,7 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
         proc.kill()
         agent_notifier.stop()
         agent_keyring.stop()
-        os.kill(bus["pid"], signal.SIGTERM)
+        _cleanup_daemons(a11y_info.get("pid"), bus["pid"])
         return {"ok": False, "error": "Could not detect active Wayland socket for cage"}
 
     state = {
@@ -269,6 +262,21 @@ def register_launched_app(argv: List[str], meta: Dict[str, Any]) -> None:
         pass
 
 
+def _terminate_pid(pid: Optional[int], sig: signal.Signals = signal.SIGTERM) -> None:
+    """Send a signal cleanly if the target PID is still alive."""
+    if pid and is_pid_alive(pid):
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def _cleanup_daemons(*pids: Optional[int]) -> None:
+    """Terminate auxiliary session daemons (a11y, notifier, keyring, D-Bus)."""
+    for pid in pids:
+        _terminate_pid(pid)
+
+
 def stop() -> Dict:
     """Terminate the amice display, private D-Bus session, agent keyring, and child processes."""
     ensure_storage_dirs()
@@ -293,33 +301,7 @@ def stop() -> Dict:
             except OSError:
                 pass
 
-        # Kill AT-SPI bus launcher daemon
-        if a11y_pid and is_pid_alive(a11y_pid):
-            try:
-                os.kill(a11y_pid, signal.SIGTERM)
-            except OSError:
-                pass
-
-        # Kill agent notification daemon
-        if notifier_pid and is_pid_alive(notifier_pid):
-            try:
-                os.kill(notifier_pid, signal.SIGTERM)
-            except OSError:
-                pass
-
-        # Kill agent keyring daemon
-        if keyring_pid and is_pid_alive(keyring_pid):
-            try:
-                os.kill(keyring_pid, signal.SIGTERM)
-            except OSError:
-                pass
-
-        # Kill private D-Bus daemon
-        if bus_pid and is_pid_alive(bus_pid):
-            try:
-                os.kill(bus_pid, signal.SIGTERM)
-            except OSError:
-                pass
+        _cleanup_daemons(a11y_pid, notifier_pid, keyring_pid, bus_pid)
     finally:
         for sock_path in RUN_DIR.glob("wayland-[1-9]*"):
             try:

@@ -113,6 +113,54 @@ class AtspiInspector:
             })
         return apps
 
+    @staticmethod
+    def _has_csd_header(win_node: Any) -> bool:
+        """Heuristic check whether a top-level frame embeds client-side header/tab decorations."""
+        csd_roles = {"header bar", "title bar", "page tab list"}
+        wm_btn_names = {"minimize", "maximize", "restore", "close"}
+        queue = [win_node]
+        for _ in range(4):
+            next_level = []
+            for node in queue:
+                for i in range(node.get_child_count()):
+                    try:
+                        ch = node.get_child_at_index(i)
+                    except Exception:
+                        continue
+                    role = (ch.get_role_name() or "").strip().lower()
+                    name = (ch.get_name() or "").strip().lower()
+                    if role in csd_roles:
+                        return True
+                    if role in ("push button", "button") and name in wm_btn_names:
+                        return True
+                    next_level.append(ch)
+            queue = next_level
+        return False
+
+    def list_window_frames(self) -> List[Dict[str, Any]]:
+        """List accessible top-level frames with client sizes, states, and CSD hints."""
+        desktop = self.get_desktop()
+        frames: List[Dict[str, Any]] = []
+        for i in range(desktop.get_child_count()):
+            app = desktop.get_child_at_index(i)
+            app_name = app.get_name() or ""
+            for j in range(app.get_child_count()):
+                win = app.get_child_at_index(j)
+                bbox = self._get_bbox(win)
+                try:
+                    states = sorted(s.value_nick for s in win.get_state_set().get_states())
+                except Exception:
+                    states = []
+                frames.append({
+                    "app_name": app_name,
+                    "title": win.get_name() or "",
+                    "bbox": [bbox["x"], bbox["y"], bbox["w"], bbox["h"]],
+                    "size": [bbox["w"], bbox["h"]],
+                    "states": states,
+                    "has_ssd": not self._has_csd_header(win),
+                })
+        return frames
+
     def find_application(self, name_pattern: str) -> Optional[Any]:
         """Find an application by exact name or substring (case-insensitive)."""
         desktop = self.get_desktop()

@@ -30,17 +30,18 @@ from inspector.unified import UnifiedInspector
 from input.driver import WaylandInputDriver
 
 
-AMICE_INSTRUCTIONS = """amice provides an isolated nested Wayland display session (cage) for the agent.
+AMICE_INSTRUCTIONS = """amice provides an isolated nested Wayland display session (labwc / cage) for the agent.
 Apps launched inside the display run in a dedicated sandbox with an isolated GNOME Keyring,
 private D-Bus session, and separate profiles stored under <project_root>/storage/.
 
 Agent Workflow:
 1. Search / discover installed applications: display_search(query="browser")
 2. Launch target app: display_launch("<app_name>") or display_search(query="...", launch_first=True)
-3. Check display status: display_status()
-4. Inspect UI elements: display_elements(query="...")
-5. Interact semantically: display_insta_click(name="...", text="...")
-6. Direct input if needed: display_click(x, y), display_type("..."), display_key("...")
+3. Check display & window states: display_status(), display_windows()
+4. Manage multiple windows: display_window(action="minimize|unminimize|maximize|unmaximize|restore|focus|close|minimize_all", window="...")
+5. Inspect UI elements (active foreground window by default): display_elements(query="...")
+6. Interact semantically: display_insta_click(name="...", text="...")
+7. Direct input if needed: display_click(x, y), display_type("..."), display_key("...")
 """
 
 if FastMCP:
@@ -58,8 +59,51 @@ def _get_inspector() -> UnifiedInspector:
 
 
 def display_status() -> Dict[str, Any]:
-    """Return the active amice display state, running PID, socket, and metadata."""
-    return display.status()
+    """Return the active amice display state, compositor, window summary, and metadata."""
+    st = display.status()
+    if st.get("running"):
+        from window.wm import list_windows
+        win_snap = list_windows(wayland_socket=st.get("socket"), include_atspi=False)
+        st["windows"] = {
+            "multiwindow_supported": win_snap.get("multiwindow_supported", False),
+            "count": win_snap.get("count", 0),
+            "minimized_count": win_snap.get("minimized_count", 0),
+            "maximized_count": win_snap.get("maximized_count", 0),
+            "active_window": win_snap.get("active_window"),
+            "list": win_snap.get("windows", []),
+        }
+    return st
+
+
+def display_windows() -> Dict[str, Any]:
+    """
+    Sense all open compositor windows and their states:
+    id, app_id, app, title, minimized, maximized, activated, fullscreen, visible, occluded, and bbox.
+    """
+    from window.wm import list_windows
+    return list_windows(include_atspi=True)
+
+
+def display_window(
+    action: str,
+    window: str = "",
+    window_id: Optional[int] = None,
+    app: str = "",
+) -> Dict[str, Any]:
+    """
+    Manage multi-window state inside the amice display.
+    Actions:
+    - 'minimize', 'unminimize', 'maximize', 'unmaximize', 'restore'
+    - 'fullscreen', 'unfullscreen', 'focus' (or 'activate'), 'close'
+    - 'minimize_all', 'toggle_minimize', 'toggle_maximize'
+    """
+    from window.wm import window_action
+    return window_action(
+        action=action,
+        window=window or None,
+        window_id=window_id,
+        app=app or None,
+    )
 
 
 def display_search(
@@ -267,23 +311,27 @@ def display_elements(
     in_viewport_only: bool = False,
 ) -> Dict[str, Any]:
     """
-    Inspect and list interactive UI elements from the active application.
-    Returns names, roles, center coordinates, bounding boxes, and viewport visibility.
+    Inspect and list interactive UI elements from the target or active foreground window.
+    Includes window state sensing (minimized, maximized, activated) alongside elements.
     """
     inspector = _get_inspector()
-    if query.strip():
-        items = inspector.find_elements(query, app_name=app if app else None)
-    else:
-        items = inspector.inspect_elements(app_name=app if app else None)
-
-    if in_viewport_only:
-        items = [it for it in items if it.get("in_viewport", True)]
-
-    return {
+    ctx = inspector.inspect_with_context(
+        app_name=app or None,
+        query=query.strip() or None,
+        in_viewport_only=in_viewport_only,
+    )
+    items = ctx.get("elements", [])
+    res: Dict[str, Any] = {
         "ok": True,
         "count": len(items),
-        "elements": items[:limit]
+        "elements": items[:limit],
+        "window": ctx.get("window"),
+        "active_window": ctx.get("active_window"),
     }
+    if ctx.get("minimized"):
+        res["minimized"] = True
+        res["warning"] = ctx.get("warning")
+    return res
 
 
 def display_insta_click(
@@ -304,7 +352,16 @@ def display_insta_click(
     inspector = _get_inspector()
     driver = _get_driver()
 
-    matches = inspector.find_elements(name, app_name=app if app else None)
+    ctx = inspector.inspect_with_context(app_name=app if app else None, query=name)
+    if ctx.get("minimized"):
+        return {
+            "ok": False,
+            "minimized": True,
+            "window": ctx.get("window"),
+            "error": ctx.get("warning") or f"Target window '{app}' is minimized",
+        }
+
+    matches = ctx.get("elements", [])
     if not matches:
         return {"ok": False, "error": f"Element '{name}' not found in active application"}
 
@@ -313,7 +370,7 @@ def display_insta_click(
     # If element is offscreen, auto-scroll it into view before clicking
     if target.get("in_viewport") is False:
         try:
-            inspector.scroll_into_view(target)
+            inspector.scroll_into_view(target, app_name=app if app else None)
             time.sleep(0.05)
         except Exception:
             pass
@@ -485,16 +542,20 @@ def display_batch(steps: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def display_debug() -> Dict[str, Any]:
-    """Inspect active amice display targets, ports, and control routes."""
+    """Inspect active amice display targets, ports, windows, and control routes."""
     st = display.status()
     if not st.get("running"):
         return {"ok": True, "running": False}
+
+    from window.wm import list_windows
+    win_snap = list_windows(wayland_socket=st.get("socket"), include_atspi=False)
 
     metas = st.get("meta", [{}])
     meta = metas[-1] if metas else {}
     return {
         "ok": True,
         "running": True,
+        "compositor": st.get("compositor", "cage"),
         "pid": st.get("pid"),
         "socket": st.get("socket"),
         "app": meta.get("app"),
@@ -503,6 +564,8 @@ def display_debug() -> Dict[str, Any]:
         "bus": st.get("bus", {}).get("address"),
         "profile_dir": meta.get("profile_dir"),
         "keyring_dir": st.get("keyring", {}).get("dir"),
+        "active_window": win_snap.get("active_window"),
+        "windows": win_snap.get("windows", []),
         "apps_meta": metas,
     }
 
@@ -510,6 +573,8 @@ def display_debug() -> Dict[str, Any]:
 # Register tools if FastMCP is available
 if mcp:
     mcp.tool()(display_status)
+    mcp.tool()(display_windows)
+    mcp.tool()(display_window)
     mcp.tool()(display_search)
     mcp.tool()(display_search_apps)
     mcp.tool()(display_start)

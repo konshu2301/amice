@@ -1,5 +1,5 @@
 """
-mcp.server - FastMCP server for amice v0.1.0.
+mcp.server - FastMCP server for amice v0.2.0.
 
 Exposes tools for the agent to:
 - Manage the isolated nested Wayland display (cage)
@@ -28,6 +28,20 @@ except ImportError:
 from window import display
 from inspector.unified import UnifiedInspector
 from input.driver import WaylandInputDriver
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_VERSION = "0.2.0"
+
+
+def get_version() -> str:
+    """Return the package version from repo VERSION file."""
+    ver_file = PROJECT_ROOT / "VERSION"
+    if ver_file.is_file():
+        val = ver_file.read_text(encoding="utf-8").strip()
+        if val:
+            return val
+    return DEFAULT_VERSION
 
 
 AMICE_INSTRUCTIONS = """amice provides an isolated nested Wayland display session (labwc / cage) for the agent.
@@ -61,6 +75,7 @@ def _get_inspector() -> UnifiedInspector:
 def display_status() -> Dict[str, Any]:
     """Return the active amice display state, compositor, window summary, and metadata."""
     st = display.status()
+    st["version"] = get_version()
     if st.get("running"):
         from window.wm import list_windows
         win_snap = list_windows(wayland_socket=st.get("socket"), include_atspi=False)
@@ -194,7 +209,16 @@ def display_launch(command: str) -> Dict[str, Any]:
         proc_env["AMICE_PRIVATE_A11Y_ADDRESS"] = private_a11y
     proc_env.pop("DISPLAY", None)
 
-    proc = subprocess.Popen(argv, env=proc_env, start_new_session=True)
+    display.LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    with open(display.LOGS_DIR / "apps.out", "ab") as app_log:
+        proc = subprocess.Popen(
+            argv,
+            env=proc_env,
+            stdin=subprocess.DEVNULL,
+            stdout=app_log,
+            stderr=app_log,
+            start_new_session=True,
+        )
     display.register_launched_app(argv, meta)
     return {
         "ok": True,
@@ -309,16 +333,20 @@ def display_elements(
     query: str = "",
     limit: int = 60,
     in_viewport_only: bool = False,
+    include_colors: bool = True,
 ) -> Dict[str, Any]:
     """
     Inspect and list interactive UI elements from the target or active foreground window.
-    Includes window state sensing (minimized, maximized, activated) alongside elements.
+    Includes window state sensing (minimized, maximized, activated), button/element colors
+    (background, foreground, border, theme), and overall window layout_colors by default
+    (set include_colors=False for geometry-only inspection).
     """
     inspector = _get_inspector()
     ctx = inspector.inspect_with_context(
         app_name=app or None,
         query=query.strip() or None,
         in_viewport_only=in_viewport_only,
+        include_colors=include_colors,
     )
     items = ctx.get("elements", [])
     res: Dict[str, Any] = {
@@ -328,6 +356,8 @@ def display_elements(
         "window": ctx.get("window"),
         "active_window": ctx.get("active_window"),
     }
+    if include_colors and "layout_colors" in ctx:
+        res["layout_colors"] = ctx["layout_colors"]
     if ctx.get("minimized"):
         res["minimized"] = True
         res["warning"] = ctx.get("warning")
@@ -352,7 +382,11 @@ def display_insta_click(
     inspector = _get_inspector()
     driver = _get_driver()
 
-    ctx = inspector.inspect_with_context(app_name=app if app else None, query=name)
+    ctx = inspector.inspect_with_context(
+        app_name=app if app else None,
+        query=name,
+        include_colors=False,
+    )
     if ctx.get("minimized"):
         return {
             "ok": False,

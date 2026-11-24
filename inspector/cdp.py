@@ -178,7 +178,7 @@ EXTRACT_ELEMENTS_JS = """
                 el.setAttribute('data-amice-id', String(id));
             } catch(e) {}
 
-            results.push({
+            const item = {
                 id: id++,
                 tag: tag,
                 role: role,
@@ -186,10 +186,145 @@ EXTRACT_ELEMENTS_JS = """
                 bbox: [x, y, w, h],
                 center: [Math.round(x + w / 2), Math.round(y + h / 2)],
                 in_viewport: inViewport
-            });
+            };
+            if (/*__INCLUDE_COLORS__*/false) {
+                item.colors = _extractCssColors(el, style);
+            }
+            results.push(item);
         }
     }
+    if (/*__WITH_LAYOUT__*/false) {
+        return { elements: results, layout: _extractLayoutColors() };
+    }
     return results;
+
+    function _extractLayoutColors() {
+        const htmlSt = window.getComputedStyle(document.documentElement);
+        const body = document.body || document.documentElement;
+        const bodySt = window.getComputedStyle(body);
+        let bg = [255, 255, 255];
+        const hBg = _parseRgba(htmlSt.backgroundColor);
+        if (hBg) bg = _blendOver(hBg, bg);
+        if (body !== document.documentElement) {
+            const bBg = _parseRgba(bodySt.backgroundColor);
+            if (bBg) bg = _blendOver(bBg, bg);
+        }
+        const fg = _parseRgba(bodySt.color);
+        const lum = 0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2];
+        const out = {
+            background: _toHex(bg[0], bg[1], bg[2]),
+            theme: lum < 128 ? 'dark' : 'light',
+            source: 'cdp'
+        };
+        if (fg) {
+            const fgRgb = _blendOver(fg, bg);
+            out.foreground = _toHex(fgRgb[0], fgRgb[1], fgRgb[2]);
+        }
+        return out;
+    }
+
+    function _parseRgba(css) {
+        if (!css || css === 'transparent' || css === 'none') return null;
+        const m = css.match(/rgba?\\(\\s*([\\d.]+)[\\s,]+([\\d.]+)[\\s,]+([\\d.]+)(?:\\s*[,/]\\s*([\\d.]+%?))?\\s*\\)/i);
+        if (!m) return null;
+        let a = 1.0;
+        if (m[4] !== undefined) {
+            a = m[4].endsWith('%') ? parseFloat(m[4]) / 100.0 : parseFloat(m[4]);
+        }
+        if (isNaN(a) || a <= 0.01) return null;
+        return [Math.round(parseFloat(m[1])), Math.round(parseFloat(m[2])), Math.round(parseFloat(m[3])), a];
+    }
+
+    function _toHex(r, g, b) {
+        return '#' + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
+    }
+
+    function _blendOver(fg, bg) {
+        const a = fg[3];
+        if (a >= 0.99) return [fg[0], fg[1], fg[2]];
+        return [
+            Math.round(fg[0] * a + bg[0] * (1 - a)),
+            Math.round(fg[1] * a + bg[1] * (1 - a)),
+            Math.round(fg[2] * a + bg[2] * (1 - a))
+        ];
+    }
+
+    function _extractCssColors(node, elStyle) {
+        const layers = [];
+        let cur = node;
+        for (let depth = 0; depth < 32 && cur; depth++) {
+            const st = (cur === node) ? elStyle : window.getComputedStyle(cur);
+            const rgba = _parseRgba(st.backgroundColor);
+            if (rgba) {
+                layers.push(rgba);
+                if (rgba[3] >= 0.99) break;
+            }
+            cur = cur.parentElement;
+        }
+
+        let bgRgb = [255, 255, 255];
+        if (layers.length > 0) {
+            let startIdx = layers.length - 1;
+            if (layers[startIdx][3] >= 0.99) {
+                bgRgb = [layers[startIdx][0], layers[startIdx][1], layers[startIdx][2]];
+                startIdx--;
+            }
+            for (let k = startIdx; k >= 0; k--) {
+                bgRgb = _blendOver(layers[k], bgRgb);
+            }
+        }
+
+        const bgImg = elStyle.backgroundImage;
+        const hasGradient = Boolean(bgImg && bgImg !== 'none' && bgImg.indexOf('gradient(') !== -1);
+        const gradientStops = [];
+        let firstGradientRgb = null;
+        if (hasGradient) {
+            const re = /rgba?\\([^)]+\\)/gi;
+            let gm;
+            while ((gm = re.exec(bgImg)) !== null && gradientStops.length < 4) {
+                const gr = _parseRgba(gm[0]);
+                if (gr) {
+                    if (!firstGradientRgb) firstGradientRgb = _blendOver(gr, bgRgb);
+                    const hex = _toHex(gr[0], gr[1], gr[2]);
+                    if (gradientStops.indexOf(hex) === -1) gradientStops.push(hex);
+                }
+            }
+        }
+
+        const selfBg = _parseRgba(elStyle.backgroundColor);
+        if (!selfBg && firstGradientRgb) {
+            bgRgb = firstGradientRgb;
+        }
+
+        const out = {
+            background: _toHex(bgRgb[0], bgRgb[1], bgRgb[2]),
+            theme: (0.2126 * bgRgb[0] + 0.7152 * bgRgb[1] + 0.0722 * bgRgb[2]) < 128 ? 'dark' : 'light',
+            source: 'cdp'
+        };
+
+        const fgRgba = _parseRgba(elStyle.color);
+        if (fgRgba) {
+            const fgRgb = _blendOver(fgRgba, bgRgb);
+            out.foreground = _toHex(fgRgb[0], fgRgb[1], fgRgb[2]);
+        }
+
+        const bw = parseFloat(elStyle.borderTopWidth || '0');
+        if (bw > 0 && elStyle.borderTopStyle !== 'none') {
+            const brRgba = _parseRgba(elStyle.borderTopColor);
+            if (brRgba) {
+                const brRgb = _blendOver(brRgba, bgRgb);
+                out.border = _toHex(brRgb[0], brRgb[1], brRgb[2]);
+            }
+        }
+
+        if (gradientStops.length > 0) {
+            out.gradient = gradientStops;
+            out.has_gradient = true;
+        } else if (bgImg && bgImg !== 'none') {
+            out.has_gradient = true;
+        }
+        return out;
+    }
 })()
 """
 
@@ -351,14 +486,41 @@ class CdpInspector:
         finally:
             ws.close()
 
-    def dump_ui_tree(self) -> List[Dict[str, Any]]:
-        """Return all interactive DOM elements with bounding boxes and centers."""
-        data = self.evaluate(EXTRACT_ELEMENTS_JS)
+    def dump_ui_with_colors(self, include_colors: bool = True) -> Dict[str, Any]:
+        """Return interactive DOM elements and computed page layout colors in one CDP call."""
+        script = EXTRACT_ELEMENTS_JS.replace("/*__WITH_LAYOUT__*/false", "true", 1)
+        if include_colors:
+            script = script.replace("/*__INCLUDE_COLORS__*/false", "true", 1)
+        data = self.evaluate(script)
+        if isinstance(data, dict):
+            return {
+                "elements": data.get("elements") if isinstance(data.get("elements"), list) else [],
+                "layout": data.get("layout") if isinstance(data.get("layout"), dict) else {},
+            }
+        return {"elements": [], "layout": {}}
+
+    def get_layout_colors(self) -> Dict[str, Any]:
+        """Extract computed CSS background, foreground, and theme for the active page."""
+        try:
+            return self.dump_ui_with_colors(include_colors=False).get("layout", {})
+        except Exception:
+            return {}
+
+    def dump_ui_tree(self, include_colors: bool = True) -> List[Dict[str, Any]]:
+        """Return all interactive DOM elements with bounding boxes, centers, and optional CSS colors."""
+        script = EXTRACT_ELEMENTS_JS
+        if include_colors:
+            script = script.replace("/*__INCLUDE_COLORS__*/false", "true", 1)
+        data = self.evaluate(script)
         return data if isinstance(data, list) else []
 
-    def find_elements(self, query: str, role: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Find DOM elements matching query text and/or role, ranked by specificity and control priority."""
-        elements = self.dump_ui_tree()
+    def _filter_and_rank(
+        self,
+        elements: List[Dict[str, Any]],
+        query: str,
+        role: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Filter and rank extracted DOM elements by query text, role, and control priority."""
         q = query.lower().strip()
         
         primary_tags = {"button", "a", "input", "textarea", "select", "summary"}
@@ -416,9 +578,36 @@ class CdpInspector:
         scored.sort(key=lambda x: -x[0])
         return [el for score, el in scored]
 
-    def find_element(self, query: str, role: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def find_elements(
+        self,
+        query: str,
+        role: Optional[str] = None,
+        include_colors: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Find DOM elements matching query text and/or role, ranked by specificity and control priority."""
+        elements = self.dump_ui_tree(include_colors=include_colors)
+        return self._filter_and_rank(elements, query=query, role=role)
+
+    def find_elements_with_colors(
+        self,
+        query: str = "",
+        role: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Find matching DOM elements (or all when query empty) alongside computed page layout colors."""
+        payload = self.dump_ui_with_colors(include_colors=True)
+        elements = payload.get("elements", [])
+        if query or role:
+            elements = self._filter_and_rank(elements, query=query, role=role)
+        return {"elements": elements, "layout": payload.get("layout", {})}
+
+    def find_element(
+        self,
+        query: str,
+        role: Optional[str] = None,
+        include_colors: bool = True,
+    ) -> Optional[Dict[str, Any]]:
         """Return the best matching DOM element."""
-        matches = self.find_elements(query, role=role)
+        matches = self.find_elements(query, role=role, include_colors=include_colors)
         return matches[0] if matches else None
 
 

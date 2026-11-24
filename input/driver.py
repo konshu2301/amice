@@ -175,7 +175,12 @@ class WaylandInputDriver:
             elem = query
         else:
             inspector = UnifiedInspector()
-            elem = inspector.find_element(str(query), role=role, app_name=app_name)
+            elem = inspector.find_element(
+                str(query),
+                role=role,
+                app_name=app_name,
+                include_colors=False,
+            )
             if not elem:
                 raise LookupError(f"No UI element found matching query: '{query}' (role: {role})")
 

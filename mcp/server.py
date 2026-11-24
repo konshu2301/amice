@@ -1,5 +1,5 @@
 """
-mcp.server - FastMCP server for amice v0.0.1.
+mcp.server - FastMCP server for amice v0.1.0.
 
 Exposes tools for the agent to:
 - Manage the isolated nested Wayland display (cage)
@@ -106,8 +106,8 @@ def display_search_apps(
 
 
 def display_start(command: str = "") -> Dict[str, Any]:
-    """Start the nested amice Wayland display compositor."""
-    cmd = command.split() if command.strip() else None
+    """Start the nested amice Wayland display compositor (defaults to Desktop Shell with Dock & App List)."""
+    cmd = command.split() if command.strip() else ["shell"]
     return display.start(command=cmd)
 
 
@@ -116,38 +116,45 @@ def display_launch(command: str) -> Dict[str, Any]:
     Launch an application in the amice display.
     If the display is not running, starts the display with this application.
     """
-    cmd = command.split() if command.strip() else ["gnome-terminal", "--wait"]
+    if command.strip() == "shell":
+        cmd = [sys.executable, "-m", "window.shell"]
+    else:
+        cmd = command.split() if command.strip() else ["shell"]
+
     st = display.status()
     if not st.get("running"):
         return display.start(command=cmd)
     
     # If display is already running, spawn the app in the existing display environment
-    from window.launcher import prepare_command, resolve_snap_internal_binary
-    argv, env, meta = prepare_command(cmd)
+    from window.launcher import prepare_command
+    host_bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS") or f"unix:path=/run/user/{os.getuid()}/bus"
+    argv, env, meta = prepare_command(cmd, wayland_socket=st.get("socket", "wayland-1"))
     cage_env = os.environ.copy()
     cage_env.update(env)
     cage_env["WAYLAND_DISPLAY"] = st.get("socket", "wayland-1")
+    cage_env["AMICE_HOST_DBUS_ADDRESS"] = host_bus
+    if st.get("bus", {}).get("address"):
+        cage_env["AMICE_PRIVATE_DBUS_ADDRESS"] = st["bus"]["address"]
 
-    is_snap = (
-        bool(resolve_snap_internal_binary(cmd[0]))
-        or bool(resolve_snap_internal_binary(argv[0]))
-        or ("/snap/" in argv[0])
-    )
-    if not is_snap:
+    if not (meta.get("is_snap") or meta.get("is_flatpak")):
         if st.get("bus", {}).get("address"):
             cage_env["DBUS_SESSION_BUS_ADDRESS"] = st["bus"]["address"]
         if st.get("a11y", {}).get("address"):
             cage_env["AT_SPI_BUS_ADDRESS"] = st["a11y"]["address"]
     else:
+        cage_env["DBUS_SESSION_BUS_ADDRESS"] = host_bus
         cage_env["AT_SPI_BUS_ADDRESS"] = f"unix:path=/run/user/{os.getuid()}/at-spi/bus_0"
 
     cage_env.pop("DISPLAY", None)
     proc = subprocess.Popen(argv, env=cage_env, start_new_session=True)
+    display.register_launched_app(argv, meta)
     return {
         "ok": True,
         "pid": proc.pid,
         "app": meta.get("app"),
+        "profile_dir": meta.get("profile_dir"),
         "socket": st.get("socket"),
+        "debug_port": meta.get("debug_port"),
         "debug_protocol": meta.get("debug_protocol")
     }
 
@@ -155,6 +162,93 @@ def display_launch(command: str) -> Dict[str, Any]:
 def display_stop() -> Dict[str, Any]:
     """Terminate the amice display session, private bus, and running apps."""
     return display.stop()
+
+
+def display_dock(
+    action: str = "list",
+    launch: str = "",
+    add: str = "",
+    remove: str = "",
+) -> Dict[str, Any]:
+    """
+    Inspect or interact with the desktop dock.
+    Actions:
+    - 'list': return all pinned dock applications with icons, categories, and command line metadata.
+    - 'launch': launch a dock item by application name into the display.
+    - 'add': pin an application to the dock by name.
+    - 'remove': unpin an application from the dock by name.
+    """
+    from window.shell import load_dock_config, DOCK_CONFIG_FILE
+    from window.launcher import search_applications
+
+    items = load_dock_config()
+
+    if action == "list" and not launch and not add and not remove:
+        return {
+            "ok": True,
+            "count": len(items),
+            "dock": items,
+            "has_app_grid_button": True
+        }
+    elif action == "launch" or launch:
+        target_name = (launch or "").lower().strip()
+        matched = None
+        for it in items:
+            if target_name in it["name"].lower() or target_name == it["id"].lower():
+                matched = it
+                break
+        if not matched:
+            matches = search_applications(target_name, limit=1)
+            if matches:
+                matched = matches[0]
+        if not matched:
+            return {"ok": False, "error": f"Application '{launch}' not found in dock"}
+        return display_launch(matched["exec"])
+    elif action == "add" or add:
+        target = add or launch
+        matches = search_applications(target, limit=1)
+        if not matches:
+            return {"ok": False, "error": f"Cannot find application '{target}' to pin"}
+        new_app = matches[0]
+        if not any(it["id"] == new_app["id"] for it in items):
+            items.append(new_app)
+            DOCK_CONFIG_FILE.write_text(json.dumps(items, indent=2), encoding="utf-8")
+        return {"ok": True, "pinned": new_app["name"], "dock_count": len(items)}
+    elif action == "remove" or remove:
+        tgt = (remove or launch).lower().strip()
+        filtered = [it for it in items if tgt != it["name"].lower() and tgt != it["id"].lower()]
+        DOCK_CONFIG_FILE.write_text(json.dumps(filtered, indent=2), encoding="utf-8")
+        return {"ok": True, "removed": remove, "dock_count": len(filtered)}
+    else:
+        return {"ok": False, "error": f"Unknown dock action '{action}'"}
+
+
+def display_applist(
+    category: str = "",
+    query: str = "",
+    limit: int = 50
+) -> Dict[str, Any]:
+    """
+    Query the complete desktop application list / grid.
+    Returns installed applications filtered by category or search query with icons, roles, and commands.
+    """
+    from window.launcher import search_applications, get_installed_applications
+    if not query and not category:
+        all_apps = get_installed_applications()
+        return {
+            "ok": True,
+            "total": len(all_apps),
+            "count": min(len(all_apps), limit),
+            "applications": all_apps[:limit]
+        }
+    matches = search_applications(query=query, category=category, limit=limit)
+    return {
+        "ok": True,
+        "query": query,
+        "category": category,
+        "count": len(matches),
+        "applications": matches
+    }
 
 
 def display_elements(
@@ -387,7 +481,8 @@ def display_debug() -> Dict[str, Any]:
     if not st.get("running"):
         return {"ok": True, "running": False}
 
-    meta = st.get("meta", [{}])[0]
+    metas = st.get("meta", [{}])
+    meta = metas[-1] if metas else {}
     return {
         "ok": True,
         "running": True,
@@ -398,7 +493,8 @@ def display_debug() -> Dict[str, Any]:
         "debug_port": meta.get("debug_port"),
         "bus": st.get("bus", {}).get("address"),
         "profile_dir": meta.get("profile_dir"),
-        "keyring_dir": st.get("keyring", {}).get("dir")
+        "keyring_dir": st.get("keyring", {}).get("dir"),
+        "apps_meta": metas,
     }
 
 
@@ -410,6 +506,8 @@ if mcp:
     mcp.tool()(display_start)
     mcp.tool()(display_launch)
     mcp.tool()(display_stop)
+    mcp.tool()(display_dock)
+    mcp.tool()(display_applist)
     mcp.tool()(display_elements)
     mcp.tool()(display_insta_click)
     mcp.tool()(display_scroll)

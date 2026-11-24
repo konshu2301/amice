@@ -176,8 +176,8 @@ class WaylandInputDriver:
         if isinstance(query, dict) and "center" in query:
             elem = query
         else:
-            from inspector.atspi import AtspiInspector
-            inspector = AtspiInspector()
+            from inspector.unified import UnifiedInspector
+            inspector = UnifiedInspector()
             elem = inspector.find_element(str(query), role=role, app_name=app_name)
             if not elem:
                 raise LookupError(f"No UI element found matching query: '{query}' (role: {role})")

@@ -20,6 +20,12 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GdkPixbuf, GLib
 
+try:
+    gi.require_version("GtkLayerShell", "0.1")
+    from gi.repository import GtkLayerShell
+except Exception:
+    GtkLayerShell = None
+
 from window.launcher import (
     STORAGE_DIR,
     prepare_command,
@@ -27,6 +33,7 @@ from window.launcher import (
     search_applications,
 )
 from window.display import register_launched_app
+from window.wm import list_windows as wm_list_windows, window_action as wm_window_action
 
 DOCK_CONFIG_FILE = STORAGE_DIR / "dock.json"
 
@@ -197,6 +204,36 @@ button.dock-button:active {
     min-width: 1px;
     margin: 6px 6px;
 }
+
+button.win-pill {
+    background-color: #242535;
+    background-image: none;
+    color: #cdd6f4;
+    border: 1px solid #313244;
+    border-radius: 14px;
+    padding: 4px 10px;
+    margin: 2px 2px;
+    font-size: 11px;
+    box-shadow: none;
+    text-shadow: none;
+}
+
+button.win-pill:hover {
+    background-color: #313244;
+}
+
+button.win-pill.active {
+    border-color: #89b4fa;
+    background-color: #2a324b;
+    color: #ffffff;
+    font-weight: bold;
+}
+
+button.win-pill.minimized {
+    background-color: #181825;
+    border-style: dashed;
+    color: #a6adc8;
+}
 """
 
 
@@ -302,8 +339,21 @@ class DesktopShellWindow(Gtk.Window):
 
     def __init__(self):
         super().__init__(title="amice Shell")
-        self.set_default_size(1280, 800)
-        self.set_position(Gtk.WindowPosition.CENTER)
+        if GtkLayerShell and GtkLayerShell.is_supported():
+            GtkLayerShell.init_for_window(self)
+            GtkLayerShell.set_layer(self, GtkLayerShell.Layer.BOTTOM)
+            for edge in (
+                GtkLayerShell.Edge.TOP,
+                GtkLayerShell.Edge.BOTTOM,
+                GtkLayerShell.Edge.LEFT,
+                GtkLayerShell.Edge.RIGHT,
+            ):
+                GtkLayerShell.set_anchor(self, edge, True)
+            GtkLayerShell.set_exclusive_zone(self, 0)
+            GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.ON_DEMAND)
+        else:
+            self.set_default_size(1280, 720)
+            self.set_position(Gtk.WindowPosition.CENTER)
 
         self.icon_resolver = IconResolver(size=48)
         self.dock_resolver = IconResolver(size=44)
@@ -313,11 +363,13 @@ class DesktopShellWindow(Gtk.Window):
         self._pending_scroll_dy = 0.0
         self._scroll_timer_id: Optional[int] = None
         self._dock_mtime: Optional[float] = None
+        self._window_snapshot: Optional[tuple] = None
 
         self._setup_css()
         self._build_ui()
         self._populate_grid(self.all_apps)
         GLib.timeout_add_seconds(2, self._check_dock_reload)
+        GLib.timeout_add(700, self._sync_windows)
 
         self.connect("key-press-event", self._on_key_press)
         self.connect("destroy", Gtk.main_quit)
@@ -448,10 +500,15 @@ class DesktopShellWindow(Gtk.Window):
             btn.connect("clicked", lambda _b, a: self.launch_app(a), app)
             self.dock_box.pack_start(btn, False, False, 0)
 
-        # Separator before App Grid button
+        # Separator before running windows / App Grid button
         sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
         sep.get_style_context().add_class("dock-separator")
         self.dock_box.pack_start(sep, False, False, 0)
+
+        # Live Running / Minimized Windows Switcher
+        self.windows_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.dock_box.pack_start(self.windows_strip, False, False, 0)
+        self._window_snapshot = None
 
         # 9-dots "Show Applications" button
         grid_btn = Gtk.Button()
@@ -467,6 +524,64 @@ class DesktopShellWindow(Gtk.Window):
         self.dock_box.pack_start(grid_btn, False, False, 0)
 
         self.dock_box.show_all()
+        self._sync_windows()
+
+    def _sync_windows(self) -> bool:
+        """Synchronize running and minimized window pills from compositor toplevel state."""
+        try:
+            snap = wm_list_windows(include_atspi=False)
+            wins = snap.get("windows") or [] if snap.get("multiwindow_supported") else []
+            key = tuple(
+                (w.get("id"), w.get("title"), bool(w.get("minimized")), bool(w.get("maximized")), bool(w.get("activated")))
+                for w in wins
+            )
+            if key == self._window_snapshot:
+                return True
+            self._window_snapshot = key
+
+            for child in self.windows_strip.get_children():
+                self.windows_strip.remove(child)
+
+            for w in wins:
+                raw_title = w.get("title") or w.get("app") or "Window"
+                short_title = (raw_title[:16] + "…") if len(raw_title) > 17 else raw_title
+                badges = []
+                if w.get("minimized"):
+                    badges.append("—")
+                elif w.get("maximized"):
+                    badges.append("□")
+                label_text = f"{short_title} [{' '.join(badges)}]" if badges else short_title
+
+                btn = Gtk.Button(label=label_text)
+                ctx = btn.get_style_context()
+                ctx.add_class("win-pill")
+                if w.get("activated"):
+                    ctx.add_class("active")
+                if w.get("minimized"):
+                    ctx.add_class("minimized")
+
+                state_tags = [
+                    name for name in ("minimized", "maximized", "activated") if w.get(name)
+                ] or ["floating"]
+                btn.set_tooltip_text(f"{raw_title} ({', '.join(state_tags)}) — click to toggle")
+                acc = btn.get_accessible()
+                if acc:
+                    acc.set_name(f"Window: {raw_title} ({', '.join(state_tags)})")
+
+                btn.connect("clicked", self._on_window_pill_clicked, w)
+                self.windows_strip.pack_start(btn, False, False, 0)
+
+            self.windows_strip.show_all()
+        except Exception:
+            pass
+        return True
+
+    def _on_window_pill_clicked(self, button: Gtk.Button, win: Dict[str, Any]):
+        """Focus/unminimize a window, or minimize it if already active."""
+        act = "minimize" if (win.get("activated") and not win.get("minimized")) else "focus"
+        wm_window_action(act, window_id=win.get("id"), include_atspi=False)
+        self._window_snapshot = None
+        self._sync_windows()
 
     def _populate_grid(self, apps: List[Dict[str, Any]]):
         # Clear current flowbox children

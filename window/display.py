@@ -1,26 +1,22 @@
 """
-window.display - Manages the isolated Wayland compositor session (cage).
+window.display - Manages the isolated Wayland compositor session (labwc / cage).
 
 Key features:
 1. Pure Isolated Wayland Socket:
-   - Starts 'cage' connected to the host display (wayland-0) so it creates an on-screen
-     nested desktop window.
-   - Assigns client apps inside it to its own nested Wayland socket (wayland-1).
+   - Prefers 'labwc' (stacking multi-window compositor with minimize/maximize &
+     wlr-foreign-toplevel-management), falling back to 'cage' if unavailable.
+   - Connects to the host display (wayland-0) and assigns client apps inside
+     the nested display to an isolated Wayland socket (wayland-1).
 2. Private Session D-Bus & Dedicated Agent Keyring:
-   - Starts a daemonized session bus (--fork) so it remains running for the lifespan
-     of all applications in the display.
-   - Automatically initializes an in-project AgentKeyring (<project_root>/storage/keyrings/)
-     so running applications have a fully functional SecretService / GNOME Keyring.
-3. In-Project Persistent Storage:
-   - State, profiles, and sessions live strictly inside <project_root>/storage/.
-4. Clean State & Cleanup:
-   - Records session PIDs, debug ports, and socket paths.
-   - Guaranteed graceful termination of cage, private D-Bus, and agent keyring daemon.
+   - Starts a daemonized session bus (--fork) and in-project AgentKeyring.
+3. In-Project Persistent Storage & Clean Teardown:
+   - Stores state, compositor configs, profiles, and logs under <project_root>/storage/.
 """
 
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -42,8 +38,87 @@ from window.notify import AgentNotifier
 
 RUN_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
 LOGS_DIR = STORAGE_DIR / "logs"
+LABWC_CFG_DIR = STORAGE_DIR / "labwc"
 STATE_FILE = STORAGE_DIR / "display.json"
 HOST_WAYLAND = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
+
+_LABWC_RC_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<labwc_config>
+  <core>
+    <decoration>server</decoration>
+    <gap>0</gap>
+    <adaptiveSync>no</adaptiveSync>
+    <allowTearing>no</allowTearing>
+  </core>
+  <placement>
+    <policy>center</policy>
+  </placement>
+  <theme>
+    <cornerRadius>8</cornerRadius>
+    <keepBorder>yes</keepBorder>
+    <maximizedDecoration>none</maximizedDecoration>
+    <dropShadows>no</dropShadows>
+    <titlebar>
+      <layout>icon:iconify,max,close</layout>
+      <showTitle>yes</showTitle>
+    </titlebar>
+    <font place="ActiveWindow"><name>sans</name><size>10</size><weight>bold</weight></font>
+    <font place="InactiveWindow"><name>sans</name><size>10</size><weight>normal</weight></font>
+  </theme>
+  <keyboard>
+    <default />
+  </keyboard>
+  <mouse>
+    <default />
+  </mouse>
+  <windowRules>
+    <windowRule title="amice Shell">
+      <skipTaskbar>yes</skipTaskbar>
+      <skipWindowSwitcher>yes</skipWindowSwitcher>
+      <fixedPosition>yes</fixedPosition>
+      <action name="Maximize" />
+      <action name="ToggleAlwaysOnBottom" />
+    </windowRule>
+  </windowRules>
+</labwc_config>
+"""
+
+_LABWC_THEMERC = """border.width: 1
+window.titlebar.padding.width: 6
+window.titlebar.padding.height: 2
+window.active.border.color: #89b4fa
+window.inactive.border.color: #313244
+window.active.title.bg: Solid
+window.active.title.bg.color: #1e1e2e
+window.inactive.title.bg: Solid
+window.inactive.title.bg.color: #181825
+window.active.label.text.color: #cdd6f4
+window.inactive.label.text.color: #a6adc8
+window.label.text.justify: left
+window.button.width: 26
+window.button.height: 26
+window.button.spacing: 4
+window.active.button.unpressed.image.color: #cdd6f4
+window.inactive.button.unpressed.image.color: #6c7086
+"""
+
+
+def _ensure_labwc_config() -> Path:
+    """Create deterministic nested compositor settings inside storage/labwc/."""
+    LABWC_CFG_DIR.mkdir(parents=True, exist_ok=True)
+    (LABWC_CFG_DIR / "rc.xml").write_text(_LABWC_RC_XML, encoding="utf-8")
+    (LABWC_CFG_DIR / "themerc-override").write_text(_LABWC_THEMERC, encoding="utf-8")
+    return LABWC_CFG_DIR
+
+
+def _select_compositor(requested: Optional[str] = None) -> str:
+    """Select preferred Wayland compositor ('labwc' for multi-window, or 'cage' fallback)."""
+    pref = (requested or os.environ.get("AMICE_COMPOSITOR") or "").strip().lower()
+    if pref == "cage":
+        return "cage"
+    if shutil.which("labwc"):
+        return "labwc"
+    return "cage"
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -108,9 +183,13 @@ def start_display_a11y(session_bus_address: str) -> Dict[str, Any]:
     return {"pid": proc.pid, "address": real_bus}
 
 
-def start(command: Optional[List[str]] = None, session_id: Optional[str] = None) -> Dict:
+def start(
+    command: Optional[List[str]] = None,
+    session_id: Optional[str] = None,
+    compositor: Optional[str] = None,
+) -> Dict:
     """
-    Launch the amice nested Wayland compositor (cage) and run command.
+    Launch the amice nested Wayland compositor (labwc or cage) and run command.
     Stores all profile and session data inside <project_root>/storage/.
     """
     ensure_storage_dirs()
@@ -157,23 +236,31 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
         private_a11y=a11y_info.get("address"),
     )
 
-    # 6. Cage environment connects to host compositor while exposing bus addresses to window.shell
-    cage_env = os.environ.copy()
-    cage_env.update(app_env)
-    cage_env["WAYLAND_DISPLAY"] = HOST_WAYLAND
-    cage_env["AMICE_HOST_DBUS_ADDRESS"] = host_bus
-    cage_env["AMICE_PRIVATE_DBUS_ADDRESS"] = bus["address"]
+    # 6. Compositor environment connects to host compositor while exposing bus addresses to window.shell
+    comp_name = _select_compositor(compositor)
+    comp_env = os.environ.copy()
+    comp_env.update(app_env)
+    comp_env["WAYLAND_DISPLAY"] = HOST_WAYLAND
+    comp_env["AMICE_HOST_DBUS_ADDRESS"] = host_bus
+    comp_env["AMICE_PRIVATE_DBUS_ADDRESS"] = bus["address"]
     if a11y_info.get("address"):
-        cage_env["AMICE_PRIVATE_A11Y_ADDRESS"] = a11y_info["address"]
-    cage_env.pop("DISPLAY", None)
+        comp_env["AMICE_PRIVATE_A11Y_ADDRESS"] = a11y_info["address"]
+    comp_env.pop("DISPLAY", None)
 
-    cage_cmd = ["cage", "--"] + argv
-    with open(LOGS_DIR / "cage.out", "ab") as cage_log:
+    if comp_name == "labwc":
+        cfg_dir = _ensure_labwc_config()
+        comp_cmd = ["labwc", "-C", str(cfg_dir), "-s", shlex.join(argv)]
+        log_file = LOGS_DIR / "labwc.out"
+    else:
+        comp_cmd = ["cage", "--"] + argv
+        log_file = LOGS_DIR / "cage.out"
+
+    with open(log_file, "ab") as comp_log:
         proc = subprocess.Popen(
-            cage_cmd,
-            env=cage_env,
-            stdout=cage_log,
-            stderr=cage_log,
+            comp_cmd,
+            env=comp_env,
+            stdout=comp_log,
+            stderr=comp_log,
             start_new_session=True,
         )
 
@@ -185,7 +272,7 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
             agent_notifier.stop()
             agent_keyring.stop()
             _cleanup_daemons(a11y_info.get("pid"), bus["pid"])
-            return {"ok": False, "error": f"cage exited immediately with code {proc.returncode}"}
+            return {"ok": False, "error": f"{comp_name} exited immediately with code {proc.returncode}"}
 
         new_socks = get_existing_sockets() - existing_socks - {HOST_WAYLAND}
         if new_socks:
@@ -197,10 +284,11 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
         agent_notifier.stop()
         agent_keyring.stop()
         _cleanup_daemons(a11y_info.get("pid"), bus["pid"])
-        return {"ok": False, "error": "Could not detect active Wayland socket for cage"}
+        return {"ok": False, "error": f"Could not detect active Wayland socket for {comp_name}"}
 
     state = {
         "pid": proc.pid,
+        "compositor": comp_name,
         "socket": assigned_socket,
         "bus": bus,
         "a11y": a11y_info,
@@ -217,13 +305,14 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
     return {
         "ok": True,
         "pid": proc.pid,
+        "compositor": comp_name,
         "socket": assigned_socket,
         "app": meta["app"],
         "session_id": meta.get("session_id"),
         "profile_dir": meta.get("profile_dir"),
         "keyring_dir": str(KEYRINGS_DIR),
         "debug_port": meta.get("debug_port"),
-        "debug_protocol": meta.get("debug_protocol")
+        "debug_protocol": meta.get("debug_protocol"),
     }
 
 

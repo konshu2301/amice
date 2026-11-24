@@ -79,13 +79,33 @@ class UnifiedInspector:
             items = [it for it in items if it.get("in_viewport", True)]
         return items
 
+    def _get_cdp_inspector(self):
+        """Return a CdpInspector for the latest running CDP-enabled application, if any."""
+        try:
+            from window.display import status
+            st = status()
+            if st.get("running"):
+                for meta in reversed(st.get("meta") or []):
+                    if (
+                        isinstance(meta, dict)
+                        and meta.get("debug_protocol") == "cdp"
+                        and meta.get("debug_port")
+                    ):
+                        from inspector.cdp import CdpInspector
+                        port = meta["debug_port"]
+                        if not self._cdp or self._cdp.port != port:
+                            self._cdp = CdpInspector(port=port)
+                        return self._cdp
+        except Exception:
+            pass
+        return None
+
     def scroll_into_view(self, element: Dict[str, Any]) -> Optional[List[int]]:
         """
-        Scroll an element into the center of the viewport and update its center.
-        Works across CDP browsers and scrolls AT-SPI applications.
+        Scroll a CDP DOM element into the center of the viewport and update its center.
         """
-        insp = self.get_inspector()
-        if hasattr(insp, "scroll_into_view") and "id" in element:
+        insp = self._get_cdp_inspector()
+        if insp and hasattr(insp, "scroll_into_view") and "id" in element:
             new_center = insp.scroll_into_view(element["id"])
             if new_center:
                 element["center"] = new_center
@@ -94,37 +114,37 @@ class UnifiedInspector:
         return element.get("center")
 
     def list_tabs(self) -> List[Dict[str, Any]]:
-        """List active browser tabs if the running app supports CDP."""
-        insp = self.get_inspector()
-        if hasattr(insp, "list_tabs"):
+        """List active browser tabs if a CDP application is running."""
+        insp = self._get_cdp_inspector()
+        if insp and hasattr(insp, "list_tabs"):
             return insp.list_tabs()
         return []
 
     def switch_tab(self, target_id: str) -> bool:
         """Switch active browser tab if supported."""
-        insp = self.get_inspector()
-        if hasattr(insp, "switch_tab"):
+        insp = self._get_cdp_inspector()
+        if insp and hasattr(insp, "switch_tab"):
             return insp.switch_tab(target_id)
         return False
 
     def new_tab(self, url: str = "about:blank") -> Dict[str, Any]:
         """Open a new browser tab if supported."""
-        insp = self.get_inspector()
-        if hasattr(insp, "new_tab"):
+        insp = self._get_cdp_inspector()
+        if insp and hasattr(insp, "new_tab"):
             return insp.new_tab(url)
         return {"ok": False, "error": "Not supported on current application"}
 
     def close_tab(self, target_id: Optional[str] = None) -> bool:
         """Close specified browser tab if supported."""
-        insp = self.get_inspector()
-        if hasattr(insp, "close_tab"):
+        insp = self._get_cdp_inspector()
+        if insp and hasattr(insp, "close_tab"):
             return insp.close_tab(target_id)
         return False
 
     def navigate(self, url: str) -> bool:
         """Navigate active browser page to URL."""
-        insp = self.get_inspector()
-        if hasattr(insp, "navigate"):
+        insp = self._get_cdp_inspector()
+        if insp and hasattr(insp, "navigate"):
             return insp.navigate(url)
         return False
 
@@ -145,7 +165,7 @@ class UnifiedInspector:
         app_name: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Find all matching elements by text and optional role."""
-        insp = self.get_inspector()
+        insp = self.get_inspector(app_name=app_name)
         try:
             if isinstance(insp, AtspiInspector):
                 return insp.find_elements(query, role=role, app_name=app_name)

@@ -210,8 +210,10 @@ class CdpInspector:
                 from window.display import status
                 st = status()
                 if st.get("running"):
-                    meta = st.get("meta", [{}])[0]
-                    port = meta.get("debug_port")
+                    for meta in reversed(st.get("meta") or []):
+                        if isinstance(meta, dict) and meta.get("debug_port"):
+                            port = meta["debug_port"]
+                            break
             except Exception:
                 pass
 
@@ -298,7 +300,7 @@ class CdpInspector:
         """Scroll DOM element into the center of the viewport and return updated center [cx, cy]."""
         script = f"""
         (() => {{
-            const el = document.querySelector('[data-amice-id="{element_id}"]') || document.querySelectorAll('*')[{element_id}];
+            const el = document.querySelector('[data-amice-id="{element_id}"]');
             if (el) {{
                 el.scrollIntoView({{behavior: 'instant', block: 'center', inline: 'center'}});
                 const r = el.getBoundingClientRect();

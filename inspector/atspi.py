@@ -63,25 +63,20 @@ class AtspiInspector:
                 "'gir1.2-atspi-2.0' are installed on the system."
             )
 
-        # 1. Check if amice display bus is running and connect to it if not set
+        # 1. Resolve AT-SPI bus address from active display state without mutating DBUS_SESSION_BUS_ADDRESS
         if not bus_address:
             try:
                 from window.display import status
-                from window.launcher import resolve_snap_internal_binary
                 st = status()
                 if st.get("running"):
-                    apps = st.get("apps", [[]])
-                    is_snap = False
-                    if apps and apps[0]:
-                        is_snap = bool(resolve_snap_internal_binary(apps[0][0]))
-
-                    if not is_snap and st.get("bus", {}).get("address"):
-                        os.environ["DBUS_SESSION_BUS_ADDRESS"] = st["bus"]["address"]
-                        if st.get("a11y", {}).get("address"):
-                            bus_address = st["a11y"]["address"]
+                    metas = st.get("meta") or []
+                    latest = metas[-1] if metas else {}
+                    is_confined = bool(latest.get("is_snap") or latest.get("is_flatpak"))
+                    private_a11y = st.get("a11y", {}).get("address")
+                    if not is_confined and private_a11y:
+                        bus_address = private_a11y
                     else:
-                        uid = os.getuid()
-                        bus_address = f"unix:path=/run/user/{uid}/at-spi/bus_0"
+                        bus_address = f"unix:path=/run/user/{os.getuid()}/at-spi/bus_0"
             except Exception:
                 pass
 
@@ -140,34 +135,6 @@ class AtspiInspector:
             name = (child.get_name() or "").lower()
             if pattern in name:
                 return child
-        return None
-
-    def get_active_window(self, app_name: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Find the primary active/focused window for an application or the desktop."""
-        app = self.find_application(app_name) if app_name else None
-        if not app:
-            # Fall back to first application with windows
-            desktop = self.get_desktop()
-            for i in range(desktop.get_child_count()):
-                child = desktop.get_child_at_index(i)
-                if child.get_child_count() > 0:
-                    app = child
-                    break
-
-        if not app or app.get_child_count() == 0:
-            return None
-
-        for i in range(app.get_child_count()):
-            win = app.get_child_at_index(i)
-            rect = self._get_bbox(win)
-            if rect["w"] > 0 and rect["h"] > 0:
-                return {
-                    "app_name": app.get_name(),
-                    "window_name": win.get_name(),
-                    "window_index": i,
-                    "bbox": [rect["x"], rect["y"], rect["w"], rect["h"]],
-                    "node": win,
-                }
         return None
 
     @staticmethod

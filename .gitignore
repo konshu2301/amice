@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
 
 # Agent runtime sessions and persistent storage (ignored from git for privacy & security)
 storage/
@@ -10,4 +11,5 @@ storage/
 
 # Local test screenshots
 *.png
+!window/assets/*.png
 *.jpg

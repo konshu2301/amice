@@ -36,14 +36,32 @@ from window.display import register_launched_app
 from window.wm import list_windows as wm_list_windows, window_action as wm_window_action
 
 DOCK_CONFIG_FILE = STORAGE_DIR / "dock.json"
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+DEFAULT_WALLPAPER_FILE = ASSETS_DIR / "wallpaper_tahoe_blue.png"
+
+
+def resolve_wallpaper_path() -> Optional[Path]:
+    """Return custom wallpaper under storage/wallpaper.* or the bundled Tahoe Blue wallpaper."""
+    for ext in ("png", "jpg", "jpeg", "webp"):
+        cand = STORAGE_DIR / f"wallpaper.{ext}"
+        if cand.is_file():
+            return cand
+    if DEFAULT_WALLPAPER_FILE.is_file():
+        return DEFAULT_WALLPAPER_FILE
+    return None
 
 SHELL_CSS = b"""
 * {
     transition: none;
 }
 
-window, scrolledwindow, scrolledwindow > viewport, viewport, flowbox, flowboxchild {
-    background-color: #11111b;
+window {
+    background-color: #091326;
+    background-image: none;
+}
+
+scrolledwindow, scrolledwindow > viewport, viewport, flowbox, flowboxchild {
+    background-color: transparent;
     background-image: none;
     border: none;
     box-shadow: none;
@@ -61,56 +79,56 @@ flowboxchild {
 }
 
 scrollbar {
-    background-color: #11111b;
+    background-color: transparent;
     background-image: none;
     border: none;
     margin: 2px;
 }
 
 scrollbar slider {
-    background-color: #313244;
+    background-color: rgba(147, 197, 253, 0.28);
     background-image: none;
     border-radius: 4px;
     min-width: 6px;
 }
 
 scrollbar slider:hover {
-    background-color: #585b70;
+    background-color: rgba(147, 197, 253, 0.50);
 }
 
 .search-container {
     padding: 16px 24px 8px 24px;
-    background-color: #11111b;
+    background-color: transparent;
 }
 
 entry.search-bar {
-    background-color: #242535;
+    background-color: rgba(15, 23, 42, 0.62);
     background-image: none;
-    color: #cdd6f4;
-    caret-color: #89b4fa;
+    color: #f0f6ff;
+    caret-color: #60a5fa;
     border-radius: 24px;
-    border: 1px solid #313244;
+    border: 1px solid rgba(147, 197, 253, 0.26);
     padding: 10px 20px;
     font-size: 15px;
     box-shadow: none;
 }
 
 entry.search-bar:focus {
-    border: 1px solid #89b4fa;
-    background-color: #2b2c40;
+    border: 1px solid #60a5fa;
+    background-color: rgba(15, 23, 42, 0.78);
 }
 
 .category-bar {
     padding: 6px 20px 12px 20px;
-    background-color: #11111b;
+    background-color: transparent;
 }
 
 button.category-pill {
-    background-color: #1e1e2e;
+    background-color: rgba(15, 23, 42, 0.56);
     background-image: none;
-    color: #a6adc8;
+    color: #cbd5e1;
     border-radius: 14px;
-    border: 1px solid #313244;
+    border: 1px solid rgba(147, 197, 253, 0.20);
     padding: 4px 12px;
     font-size: 12px;
     box-shadow: none;
@@ -118,32 +136,32 @@ button.category-pill {
 }
 
 button.category-pill:hover {
-    background-color: #313244;
-    color: #cdd6f4;
+    background-color: rgba(30, 58, 138, 0.62);
+    color: #ffffff;
 }
 
 button.category-pill:checked, button.category-pill.active {
-    background-color: #89b4fa;
+    background-color: #38bdf8;
     background-image: none;
-    color: #11111b;
-    border-color: #89b4fa;
+    color: #061224;
+    border-color: #7dd3fc;
     font-weight: bold;
 }
 
 button.category-pill:checked label, button.category-pill.active label {
-    color: #11111b;
+    color: #061224;
 }
 
 .grid-scroll {
-    background-color: #11111b;
+    background-color: transparent;
     background-image: none;
     border: none;
 }
 
 button.app-tile {
-    background-color: #181825;
+    background-color: rgba(15, 23, 42, 0.54);
     background-image: none;
-    border: 1px solid transparent;
+    border: 1px solid rgba(147, 197, 253, 0.14);
     border-radius: 14px;
     padding: 12px 8px;
     margin: 4px;
@@ -152,16 +170,16 @@ button.app-tile {
 }
 
 button.app-tile:hover {
-    background-color: #26263a;
-    border: 1px solid #313244;
+    background-color: rgba(30, 58, 138, 0.58);
+    border: 1px solid rgba(125, 211, 252, 0.42);
 }
 
 button.app-tile:active {
-    background-color: #313244;
+    background-color: rgba(37, 99, 235, 0.55);
 }
 
 .app-title {
-    color: #cdd6f4;
+    color: #eef6ff;
     font-size: 12px;
     margin-top: 6px;
     font-weight: 500;
@@ -169,15 +187,24 @@ button.app-tile:active {
 
 .dock-outer {
     padding-bottom: 16px;
-    background-color: #11111b;
+    background-color: transparent;
 }
 
 .dock-container {
-    background-color: #1e1e2e;
+    background-color: rgba(13, 21, 40, 0.66);
     background-image: none;
     border-radius: 28px;
-    border: 1px solid #313244;
+    border: 1px solid rgba(147, 197, 253, 0.24);
     padding: 8px 16px;
+    box-shadow: none;
+}
+
+.win-strip-container {
+    background-color: rgba(13, 21, 40, 0.66);
+    background-image: none;
+    border-radius: 18px;
+    border: 1px solid rgba(147, 197, 253, 0.22);
+    padding: 4px 10px;
     box-shadow: none;
 }
 
@@ -192,24 +219,24 @@ button.dock-button {
 }
 
 button.dock-button:hover {
-    background-color: #313244;
+    background-color: rgba(96, 165, 250, 0.22);
 }
 
 button.dock-button:active {
-    background-color: #45475a;
+    background-color: rgba(96, 165, 250, 0.36);
 }
 
 .dock-separator {
-    background-color: #313244;
+    background-color: rgba(147, 197, 253, 0.25);
     min-width: 1px;
     margin: 6px 6px;
 }
 
 button.win-pill {
-    background-color: #242535;
+    background-color: rgba(15, 23, 42, 0.64);
     background-image: none;
-    color: #cdd6f4;
-    border: 1px solid #313244;
+    color: #e2e8f0;
+    border: 1px solid rgba(147, 197, 253, 0.20);
     border-radius: 14px;
     padding: 4px 10px;
     margin: 2px 2px;
@@ -219,20 +246,20 @@ button.win-pill {
 }
 
 button.win-pill:hover {
-    background-color: #313244;
+    background-color: rgba(30, 58, 138, 0.64);
 }
 
 button.win-pill.active {
-    border-color: #89b4fa;
-    background-color: #2a324b;
+    border-color: #38bdf8;
+    background-color: rgba(29, 78, 216, 0.56);
     color: #ffffff;
     font-weight: bold;
 }
 
 button.win-pill.minimized {
-    background-color: #181825;
+    background-color: rgba(10, 16, 32, 0.58);
     border-style: dashed;
-    color: #a6adc8;
+    color: #94a3b8;
 }
 """
 
@@ -320,6 +347,84 @@ class IconResolver:
         return pix
 
 
+class WallpaperCanvas(Gtk.DrawingArea):
+    """Cached aspect-fill desktop wallpaper renderer with toggleable App Grid scrim."""
+
+    def __init__(self, scrim_alpha: float = 0.36):
+        super().__init__()
+        self._scrim_alpha = scrim_alpha
+        self._src_path: Optional[Path] = None
+        self._src_mtime: Optional[float] = None
+        self._src_pixbuf: Optional[GdkPixbuf.Pixbuf] = None
+        self._cached_pixbuf: Optional[GdkPixbuf.Pixbuf] = None
+        self._cached_key = None
+        self.set_hexpand(True)
+        self.set_vexpand(True)
+        self.connect("draw", self._on_draw)
+
+    def set_scrim(self, enabled: bool):
+        alpha = 0.36 if enabled else 0.0
+        if alpha != self._scrim_alpha:
+            self._scrim_alpha = alpha
+            self.queue_draw()
+
+    def _ensure_source(self):
+        path = resolve_wallpaper_path()
+        if not path:
+            self._src_path = None
+            self._src_pixbuf = None
+            return
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return
+        if path != self._src_path or mtime != self._src_mtime or self._src_pixbuf is None:
+            try:
+                self._src_pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(path))
+                self._src_path = path
+                self._src_mtime = mtime
+                self._cached_key = None
+            except Exception:
+                self._src_pixbuf = None
+
+    def _get_scaled_pixbuf(self, width: int, height: int) -> Optional[GdkPixbuf.Pixbuf]:
+        self._ensure_source()
+        if not self._src_pixbuf or width <= 0 or height <= 0:
+            return None
+        key = (width, height, self._src_path, self._src_mtime)
+        if key == self._cached_key and self._cached_pixbuf is not None:
+            return self._cached_pixbuf
+
+        sw = self._src_pixbuf.get_width()
+        sh = self._src_pixbuf.get_height()
+        scale = max(width / sw, height / sh)
+        scaled_w = max(width, int(round(sw * scale)))
+        scaled_h = max(height, int(round(sh * scale)))
+        scaled = self._src_pixbuf.scale_simple(scaled_w, scaled_h, GdkPixbuf.InterpType.BILINEAR)
+        crop_x = max(0, (scaled_w - width) // 2)
+        crop_y = max(0, (scaled_h - height) // 2)
+        self._cached_pixbuf = scaled.new_subpixbuf(crop_x, crop_y, width, height)
+        self._cached_key = key
+        return self._cached_pixbuf
+
+    def _on_draw(self, widget, cr) -> bool:
+        alloc = self.get_allocation()
+        w, h = alloc.width, alloc.height
+        pix = self._get_scaled_pixbuf(w, h)
+        if pix is not None:
+            Gdk.cairo_set_source_pixbuf(cr, pix, 0, 0)
+            cr.paint()
+        else:
+            cr.set_source_rgb(0.04, 0.11, 0.26)
+            cr.paint()
+
+        if self._scrim_alpha > 0.0:
+            cr.set_source_rgba(0.03, 0.05, 0.11, self._scrim_alpha)
+            cr.rectangle(0, 0, w, h)
+            cr.fill()
+        return False
+
+
 class DesktopShellWindow(Gtk.Window):
     """
     Main desktop shell window displaying Search Bar, Category Filters,
@@ -388,8 +493,18 @@ class DesktopShellWindow(Gtk.Window):
         )
 
     def _build_ui(self):
+        overlay = Gtk.Overlay()
+        overlay.set_hexpand(True)
+        overlay.set_vexpand(True)
+        self.add(overlay)
+
+        self.wallpaper = WallpaperCanvas(scrim_alpha=0.36)
+        overlay.add(self.wallpaper)
+
         self.main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self.add(self.main_box)
+        self.main_box.set_hexpand(True)
+        self.main_box.set_vexpand(True)
+        overlay.add_overlay(self.main_box)
 
         # 1. Top Section: Search Bar & Category Pills
         self.top_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -457,14 +572,21 @@ class DesktopShellWindow(Gtk.Window):
             v_adj.set_step_increment(48)
             v_adj.set_page_increment(240)
 
-        # 3. Bottom Section: Floating Dock
-        dock_outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        # 3. Bottom Section: Live Running Windows Strip + Stationary Floating Dock
+        dock_outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         dock_outer.get_style_context().add_class("dock-outer")
         dock_outer.set_halign(Gtk.Align.CENTER)
         self.main_box.pack_end(dock_outer, False, False, 0)
 
+        self.windows_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.windows_strip.get_style_context().add_class("win-strip-container")
+        self.windows_strip.set_halign(Gtk.Align.CENTER)
+        self.windows_strip.set_no_show_all(True)
+        dock_outer.pack_start(self.windows_strip, False, False, 0)
+
         self.dock_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.dock_box.get_style_context().add_class("dock-container")
+        self.dock_box.set_halign(Gtk.Align.CENTER)
         dock_outer.pack_start(self.dock_box, False, False, 0)
 
         self._build_dock()
@@ -500,15 +622,10 @@ class DesktopShellWindow(Gtk.Window):
             btn.connect("clicked", lambda _b, a: self.launch_app(a), app)
             self.dock_box.pack_start(btn, False, False, 0)
 
-        # Separator before running windows / App Grid button
+        # Separator before App Grid button
         sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
         sep.get_style_context().add_class("dock-separator")
         self.dock_box.pack_start(sep, False, False, 0)
-
-        # Live Running / Minimized Windows Switcher
-        self.windows_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        self.dock_box.pack_start(self.windows_strip, False, False, 0)
-        self._window_snapshot = None
 
         # 9-dots "Show Applications" button
         grid_btn = Gtk.Button()
@@ -542,6 +659,10 @@ class DesktopShellWindow(Gtk.Window):
             for child in self.windows_strip.get_children():
                 self.windows_strip.remove(child)
 
+            if not wins:
+                self.windows_strip.hide()
+                return True
+
             for w in wins:
                 raw_title = w.get("title") or w.get("app") or "Window"
                 short_title = (raw_title[:16] + "…") if len(raw_title) > 17 else raw_title
@@ -570,8 +691,9 @@ class DesktopShellWindow(Gtk.Window):
 
                 btn.connect("clicked", self._on_window_pill_clicked, w)
                 self.windows_strip.pack_start(btn, False, False, 0)
+                btn.show()
 
-            self.windows_strip.show_all()
+            self.windows_strip.show()
         except Exception:
             pass
         return True
@@ -683,6 +805,7 @@ class DesktopShellWindow(Gtk.Window):
 
     def _on_toggle_app_grid(self, button: Gtk.Button):
         self.app_grid_visible = not self.app_grid_visible
+        self.wallpaper.set_scrim(self.app_grid_visible)
         if self.app_grid_visible:
             self.top_box.show()
             self.scrolled.show()
@@ -702,7 +825,17 @@ class DesktopShellWindow(Gtk.Window):
         cage_env.pop("DISPLAY", None)
 
         try:
-            proc = subprocess.Popen(argv, env=cage_env, start_new_session=True)
+            logs_dir = STORAGE_DIR / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            with open(logs_dir / "apps.out", "ab") as app_log:
+                proc = subprocess.Popen(
+                    argv,
+                    env=cage_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=app_log,
+                    stderr=app_log,
+                    start_new_session=True,
+                )
             GLib.child_watch_add(GLib.PRIORITY_DEFAULT, proc.pid, lambda *_: None)
             register_launched_app(argv, meta)
         except Exception as e:

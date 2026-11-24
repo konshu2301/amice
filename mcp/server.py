@@ -34,11 +34,12 @@ Apps launched inside the display run in a dedicated sandbox with an isolated GNO
 private D-Bus session, and separate profiles stored under <project_root>/storage/.
 
 Agent Workflow:
-1. Check display status: display_status()
-2. Launch target app: display_launch("<app_name>")
-3. Inspect UI elements: display_elements(query="...")
-4. Interact semantically: display_insta_click(name="...", text="...")
-5. Direct input if needed: display_click(x, y), display_type("..."), display_key("...")
+1. Search / discover installed applications: display_search(query="browser")
+2. Launch target app: display_launch("<app_name>") or display_search(query="...", launch_first=True)
+3. Check display status: display_status()
+4. Inspect UI elements: display_elements(query="...")
+5. Interact semantically: display_insta_click(name="...", text="...")
+6. Direct input if needed: display_click(x, y), display_type("..."), display_key("...")
 """
 
 if FastMCP:
@@ -58,6 +59,50 @@ def _get_inspector() -> UnifiedInspector:
 def display_status() -> Dict[str, Any]:
     """Return the active amice display state, running PID, socket, and metadata."""
     return display.status()
+
+
+def display_search(
+    query: str = "",
+    category: str = "",
+    limit: int = 20,
+    launch_first: bool = False,
+    refresh: bool = False
+) -> Dict[str, Any]:
+    """
+    Search installed desktop applications like the system search bar.
+    Acts as an application discovery and launch pipeline:
+    - Queries all standard XDG application catalogs (~/.local/share/applications, /usr/share/applications, Snaps, Flatpaks).
+    - Ranks results by matching query against Name, GenericName, Keywords, Categories, Executable command, and Comments.
+    - If query is empty, lists all installed launchable applications on the machine.
+    - If launch_first=True, immediately launches the top matching application into the isolated amice display.
+    """
+    from window.launcher import search_applications, get_installed_applications
+    all_apps = get_installed_applications(force_refresh=refresh)
+    matches = search_applications(query=query, category=category, limit=limit, force_refresh=refresh)
+    res: Dict[str, Any] = {
+        "ok": True,
+        "query": query,
+        "count": len(matches),
+        "total_installed": len(all_apps),
+        "applications": matches
+    }
+    if launch_first and matches:
+        top_app = matches[0]
+        launch_res = display_launch(top_app["exec"])
+        res["launched"] = launch_res
+        res["launched_app"] = top_app["name"]
+    return res
+
+
+def display_search_apps(
+    query: str = "",
+    category: str = "",
+    limit: int = 20,
+    launch_first: bool = False,
+    refresh: bool = False
+) -> Dict[str, Any]:
+    """Alias for display_search application discovery and launch pipeline."""
+    return display_search(query=query, category=category, limit=limit, launch_first=launch_first, refresh=refresh)
 
 
 def display_start(command: str = "") -> Dict[str, Any]:
@@ -360,6 +405,8 @@ def display_debug() -> Dict[str, Any]:
 # Register tools if FastMCP is available
 if mcp:
     mcp.tool()(display_status)
+    mcp.tool()(display_search)
+    mcp.tool()(display_search_apps)
     mcp.tool()(display_start)
     mcp.tool()(display_launch)
     mcp.tool()(display_stop)

@@ -24,6 +24,7 @@ import re
 import shutil
 import socket
 import subprocess
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -194,59 +195,208 @@ def resolve_snap_internal_binary(cmd_name: str) -> Optional[str]:
     return None
 
 
-def resolve_desktop_entry(name_query: str) -> Optional[List[str]]:
-    """
-    Look up standard XDG .desktop application entries across system and user directories.
-    Resolves human app names, desktop file stems, or TryExec binaries to their executable command.
-    """
-    search_dirs = [
+_APP_CATALOG_CACHE: Dict[str, Any] = {"timestamp": 0.0, "apps": []}
+
+
+def get_desktop_search_dirs() -> List[Path]:
+    """Return standard XDG desktop entry search directories in priority order."""
+    dirs = [
         Path.home() / ".local/share/applications",
+        Path("/usr/local/share/applications"),
         Path("/usr/share/applications"),
         Path("/var/lib/snapd/desktop/applications"),
         Path("/var/lib/flatpak/exports/share/applications"),
+        Path.home() / ".local/share/flatpak/exports/share/applications",
     ]
-    q = name_query.lower().strip().replace(" ", "").replace("-", "").replace("_", "")
-    candidates = []
-    for d in search_dirs:
-        if not d.exists():
+    xdg_data = os.environ.get("XDG_DATA_DIRS", "")
+    if xdg_data:
+        for p in xdg_data.split(":"):
+            if p.strip():
+                cand = Path(p.strip()) / "applications"
+                if cand not in dirs:
+                    dirs.append(cand)
+    return [d for d in dirs if d.exists()]
+
+
+def parse_desktop_file(file_path: Path) -> Optional[Dict[str, Any]]:
+    """Parse an XDG .desktop file and extract clean metadata and executable args."""
+    try:
+        content = file_path.read_text(errors="ignore")
+    except Exception:
+        return None
+
+    lines = content.splitlines()
+    in_entry = False
+    data = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
             continue
-        for df in d.glob("*.desktop"):
-            try:
-                text = df.read_text(errors="ignore")
-                name_m = re.search(r"(?m)^Name=(.+)$", text)
-                exec_m = re.search(r"(?m)^Exec=([^\n]+)$", text)
-                try_m = re.search(r"(?m)^TryExec=([^\n]+)$", text)
-                if not exec_m:
-                    continue
-                app_name = name_m.group(1).strip() if name_m else df.stem
-                try_exec = try_m.group(1).strip() if try_m else ""
-                raw_exec = exec_m.group(1).strip()
-                clean_args = re.sub(r"%[a-zA-Z]", "", raw_exec).strip().split()
-                if not clean_args:
-                    continue
+        if line.startswith("[") and line.endswith("]"):
+            in_entry = (line == "[Desktop Entry]")
+            continue
+        if in_entry and "=" in line:
+            k, v = line.split("=", 1)
+            k = k.strip()
+            # Preserve primary keys only (skip localized Name[fr] unless base missing)
+            if "[" in k:
+                continue
+            if k not in data:
+                data[k] = v.strip()
 
-                stem_clean = df.stem.lower().replace("-", "").replace("_", "").replace(".", "")
-                app_clean = app_name.lower().replace(" ", "").replace("-", "").replace("_", "")
-                try_clean = try_exec.lower().replace("-", "").replace("_", "")
+    if data.get("Type", "Application") != "Application":
+        return None
+    if not data.get("Exec") or not data.get("Name"):
+        return None
+    if data.get("NoDisplay", "").lower() == "true" or data.get("Hidden", "").lower() == "true":
+        return None
 
-                score = 0
-                if q == stem_clean or q == app_clean or q == try_clean:
-                    score = 100
-                elif stem_clean.endswith(q) or app_clean == q or try_clean == q:
-                    score = 90
-                elif q in stem_clean or q in app_clean or q in try_clean:
-                    score = 60
-                elif stem_clean in q or app_clean in q or (try_clean and try_clean in q):
-                    score = 50
+    raw_exec = data.get("Exec", "")
+    clean_exec = re.sub(r"%[a-zA-Z]", "", raw_exec).strip()
+    cmd_tokens = clean_exec.split()
+    if not cmd_tokens:
+        return None
 
-                if score > 0:
-                    candidates.append((score, clean_args))
-            except Exception:
-                pass
+    return {
+        "id": file_path.stem,
+        "name": data.get("Name", file_path.stem),
+        "generic_name": data.get("GenericName", ""),
+        "comment": data.get("Comment", ""),
+        "exec": clean_exec,
+        "command": cmd_tokens[0],
+        "args": cmd_tokens,
+        "icon": data.get("Icon", ""),
+        "categories": [c for c in data.get("Categories", "").split(";") if c],
+        "keywords": [k for k in data.get("Keywords", "").split(";") if k],
+        "terminal": data.get("Terminal", "").lower() == "true",
+        "desktop_file": str(file_path)
+    }
 
-    if candidates:
-        candidates.sort(key=lambda x: -x[0])
-        return candidates[0][1]
+
+def get_installed_applications(force_refresh: bool = False) -> List[Dict[str, Any]]:
+    """
+    Return all installed, launchable applications across system and user XDG catalogs.
+    Deduplicates entries and caches in memory.
+    """
+    now = time.time()
+    if not force_refresh and _APP_CATALOG_CACHE["apps"] and (now - _APP_CATALOG_CACHE["timestamp"] < 15.0):
+        return _APP_CATALOG_CACHE["apps"]
+
+    apps = {}
+    for d in get_desktop_search_dirs():
+        for p in d.glob("*.desktop"):
+            entry = parse_desktop_file(p)
+            if entry:
+                key = entry["name"].lower()
+                if key not in apps:
+                    apps[key] = entry
+
+    app_list = list(apps.values())
+    _APP_CATALOG_CACHE["timestamp"] = now
+    _APP_CATALOG_CACHE["apps"] = app_list
+    return app_list
+
+
+def search_applications(
+    query: str = "",
+    category: str = "",
+    limit: int = 20,
+    force_refresh: bool = False
+) -> List[Dict[str, Any]]:
+    """
+    Universal search pipeline for installed desktop applications.
+    Scores candidates by matching query against name, generic_name, binary command,
+    desktop stem, keywords, categories, and description.
+    """
+    all_apps = get_installed_applications(force_refresh=force_refresh)
+    q = query.lower().strip()
+    q_norm = q.replace(" ", "").replace("-", "").replace("_", "")
+    is_short = len(q) <= 2
+
+    results = []
+    for app in all_apps:
+        categories = [c.lower() for c in app.get("categories", [])]
+        if category and not any(category.lower() in c for c in categories):
+            continue
+
+        if not q:
+            results.append((100, app))
+            continue
+
+        name = app.get("name", "").lower()
+        name_norm = name.replace(" ", "").replace("-", "").replace("_", "")
+        gen_name = app.get("generic_name", "").lower()
+        comment = app.get("comment", "").lower()
+        cmd = Path(app.get("command", "")).name.lower()
+        stem = app.get("id", "").lower()
+        keywords = [k.lower() for k in app.get("keywords", [])]
+
+        score = 0
+        # 1. Name matches
+        if q == name or q_norm == name_norm:
+            score += 250
+        elif name.startswith(q) or name_norm.startswith(q_norm):
+            score += 140
+        elif any(w.startswith(q) for w in name.split()):
+            score += 110
+        elif not is_short and q in name:
+            score += 70
+
+        # 2. Generic Name matches (e.g. 'Web Browser', 'Text Editor')
+        if q == gen_name:
+            score += 130
+        elif gen_name.startswith(q) or any(w.startswith(q) for w in gen_name.split()):
+            score += 90
+        elif not is_short and q in gen_name:
+            score += 60
+
+        # 3. Executable command / desktop file stem
+        if q == cmd or q == stem:
+            score += 160
+        elif cmd.startswith(q) or stem.startswith(q):
+            score += 100
+        elif not is_short and (q in cmd or q in stem):
+            score += 50
+
+        # 4. Keywords
+        for kw in keywords:
+            if q == kw:
+                score += 80
+            elif kw.startswith(q) or any(w.startswith(q) for w in kw.split()):
+                score += 50
+            elif not is_short and q in kw:
+                score += 30
+
+        # 5. Categories
+        for cat in categories:
+            if q == cat:
+                score += 40
+            elif not is_short and q in cat:
+                score += 20
+
+        # 6. Comment / Description
+        if not is_short and q in comment:
+            score += 15
+
+        if score > 0:
+            results.append((score, app))
+
+    if not q:
+        results.sort(key=lambda x: x[1]["name"].lower())
+    else:
+        results.sort(key=lambda x: -x[0])
+
+    return [app for score, app in results[:limit]]
+
+
+def resolve_desktop_entry(name_query: str) -> Optional[List[str]]:
+    """
+    Resolve application names, desktop stems, or TryExec binaries to their executable command
+    via the search pipeline.
+    """
+    matches = search_applications(name_query, limit=1)
+    if matches:
+        return matches[0]["args"]
     return None
 
 

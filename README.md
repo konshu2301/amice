@@ -13,6 +13,7 @@ A universal, sandbox-safe agent-desktop runtime environment with complete layout
    - Zero hardcoded application names or static binary paths.
    - Dynamic runtime discovery: inspects ELF shared libraries, symbols (`QApplication`, `libgtk`, `XRE_main`, `ELECTRON_RUN_AS_NODE`, `libwebkit2gtk`, `ChromeMain`), package framework layouts, and recursive shell wrappers.
    - Universal XDG desktop entry resolution: standard search across system and user application directories.
+   - Native Desktop Search Pipeline (`display_search` / `display_search_apps`): acts as the pipeline for the system search bar, dynamically discovering, ranking, and launching applications across user, system, Snap, and Flatpak catalogs without needing shell commands (`snap list`, `dpkg`, `find`).
    - First-class support for all major desktop and web GUI runtime families:
      - **Chromium / Web Engines**: Remote debugging protocol (CDP) for high-speed DOM extraction, viewport tracking, auto-scroll, and tab lifecycle management.
      - **Electron**: Automated Ozone Wayland configuration and accessibility tree routing.

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# amice v0.2.0 stdio MCP entrypoint.
+# Uses Python -I (isolated mode) so this repo's local mcp/ package never
+# shadows the installed official `mcp` / `fastmcp` PyPI package.
+
+set -euo pipefail
+
+AMICE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export AMICE_ROOT
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+    export WAYLAND_DISPLAY="wayland-0"
+fi
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+
+pick_python() {
+    local candidates=()
+    [ -n "${AMICE_PYTHON:-}" ] && candidates+=("$AMICE_PYTHON")
+    candidates+=(
+        "$AMICE_ROOT/.venv/bin/python"
+        "$HOME/mcp/venv-amice/bin/python"
+        "$(command -v python3 || true)"
+    )
+    for py in "${candidates[@]}"; do
+        [ -x "$py" ] || continue
+        if "$py" -I -c "import fastmcp" >/dev/null 2>&1 || "$py" -I -c "import mcp.server" >/dev/null 2>&1; then
+            printf '%s\n' "$py"
+            return 0
+        fi
+    done
+    return 1
+}
+
+PY_BIN="$(pick_python || true)"
+if [ -z "$PY_BIN" ]; then
+    echo "amice-mcp: no Python interpreter with 'mcp' or 'fastmcp' installed" >&2
+    exit 1
+fi
+
+cd "$AMICE_ROOT"
+exec "$PY_BIN" -I -c '
+import os, runpy, sys
+root = os.environ["AMICE_ROOT"]
+sys.path.append(root)
+runpy.run_path(os.path.join(root, "mcp", "server.py"), run_name="__main__")
+' "$@"

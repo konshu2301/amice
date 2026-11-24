@@ -19,18 +19,25 @@ class UnifiedInspector:
         self._atspi: Optional[AtspiInspector] = None
         self._cdp: Optional[Any] = None
 
-    def _get_active_meta(self) -> Dict[str, Any]:
+    def _get_active_meta(self, app_name: Optional[str] = None) -> Dict[str, Any]:
         try:
             from window.display import status
             st = status()
-            if st.get("running") and st.get("meta"):
-                return st["meta"][0]
+            metas = st.get("meta") or []
+            if st.get("running") and metas:
+                if app_name:
+                    q = app_name.lower()
+                    for m in reversed(metas):
+                        if q in m.get("app", "").lower():
+                            return m
+                    return {}
+                return metas[-1]
         except Exception:
             pass
         return {}
 
-    def get_inspector(self):
-        meta = self._get_active_meta()
+    def get_inspector(self, app_name: Optional[str] = None):
+        meta = self._get_active_meta(app_name=app_name)
         protocol = meta.get("debug_protocol", "atspi")
         port = meta.get("debug_port")
 
@@ -54,7 +61,7 @@ class UnifiedInspector:
         in_viewport_only: bool = False,
     ) -> List[Dict[str, Any]]:
         """Extract all interactive UI elements from the active application."""
-        insp = self.get_inspector()
+        insp = self.get_inspector(app_name=app_name)
         items = []
         if hasattr(insp, "dump_ui_tree"):
             try:

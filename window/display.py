@@ -24,6 +24,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Any
@@ -35,7 +36,6 @@ from window.launcher import (
     KEYRINGS_DIR,
     ensure_storage_dirs,
     prepare_command,
-    resolve_snap_internal_binary,
 )
 from window.keyring import AgentKeyring
 from window.notify import AgentNotifier
@@ -128,7 +128,10 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
         except OSError:
             pass
 
-    default_cmd = command if command else ["gnome-terminal", "--wait"]
+    if not command or command == ["shell"]:
+        default_cmd = [sys.executable, "-m", "window.shell"]
+    else:
+        default_cmd = command
     existing_socks = get_existing_sockets()
 
     # 1. Start private persistent D-Bus session
@@ -146,24 +149,28 @@ def start(command: Optional[List[str]] = None, session_id: Optional[str] = None)
     a11y_info = start_display_a11y(bus["address"])
 
     # 5. Prepare command and sandboxed environment (pointing to project storage)
+    host_bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS") or f"unix:path=/run/user/{os.getuid()}/bus"
+    host_a11y = f"unix:path=/run/user/{os.getuid()}/at-spi/bus_0"
     argv, app_env, meta = prepare_command(default_cmd, session_id=session_id)
 
     # 6. Cage environment connects to host compositor to create its top-level window
     cage_env = os.environ.copy()
     cage_env.update(app_env)
     cage_env["WAYLAND_DISPLAY"] = HOST_WAYLAND
-    is_snap = (
-        bool(resolve_snap_internal_binary(default_cmd[0]))
-        or bool(resolve_snap_internal_binary(argv[0]))
-        or ("/snap/" in argv[0])
-    )
-    if not is_snap:
+    cage_env["AMICE_HOST_DBUS_ADDRESS"] = host_bus
+    cage_env["AMICE_PRIVATE_DBUS_ADDRESS"] = bus["address"]
+    if a11y_info.get("address"):
+        cage_env["AMICE_PRIVATE_A11Y_ADDRESS"] = a11y_info["address"]
+
+    if meta.get("is_snap") or meta.get("is_flatpak"):
+        cage_env["DBUS_SESSION_BUS_ADDRESS"] = host_bus
+        cage_env["AT_SPI_BUS_ADDRESS"] = host_a11y
+    else:
         cage_env["DBUS_SESSION_BUS_ADDRESS"] = bus["address"]
         if a11y_info.get("address"):
             cage_env["AT_SPI_BUS_ADDRESS"] = a11y_info["address"]
-    else:
-        # Snap apps are confined by AppArmor and must route accessibility to the host user AT-SPI bus
-        cage_env["AT_SPI_BUS_ADDRESS"] = f"unix:path=/run/user/{os.getuid()}/at-spi/bus_0"
+        else:
+            cage_env["AT_SPI_BUS_ADDRESS"] = host_a11y
     cage_env.pop("DISPLAY", None)
 
     cage_log = open(LOGS_DIR / "cage.out", "ab")
@@ -241,6 +248,25 @@ def status() -> Dict:
         pass
 
     return {"ok": True, "running": False}
+
+
+def register_launched_app(argv: List[str], meta: Dict[str, Any]) -> None:
+    """Append a launched application's argv and metadata into the active display state."""
+    if not STATE_FILE.exists():
+        return
+    try:
+        data = json.loads(STATE_FILE.read_text())
+        if not is_pid_alive(data.get("pid", 0)):
+            return
+        apps = data.get("apps", [])
+        metas = data.get("meta", [])
+        apps.append(argv)
+        metas.append(meta)
+        data["apps"] = apps
+        data["meta"] = metas
+        STATE_FILE.write_text(json.dumps(data, indent=2))
+    except Exception:
+        pass
 
 
 def stop() -> Dict:

@@ -1,6 +1,6 @@
-# amice v0.1.0
+# amice v0.2.0
 
-**A Universal, Sandbox-Preserving Agent-Desktop Runtime Environment with Semantic Control Mapping, Dynamic Framework Discovery, and Isolated Wayland Compositing.**
+**A Universal, Sandbox-Preserving Agent-Desktop Runtime Environment with Semantic Control Mapping, Multi-Window Management, Dynamic Framework Discovery, and Isolated Wayland Compositing.**
 
 ---
 
@@ -8,7 +8,7 @@
 
 `amice` provides autonomous AI coding assistants, computer-use agents, and automation frameworks with a clean, dedicated desktop operating environment. 
 
-Unlike traditional browser-only automation or fragile vision-based screenshot loops, `amice` combines an **isolated nested Wayland compositor (`cage`)**, a **private D-Bus session and agent keyring**, a **unified multi-tier UI inspector (CDP + AT-SPI2)**, an **interactive desktop shell (Dock + App List + Search Bar)**, and **coordinate-free semantic input drivers**.
+Unlike traditional browser-only automation or fragile vision-based screenshot loops, `amice` combines an **isolated nested Wayland stacking compositor (`labwc`, with `cage` fallback)**, **foreign-toplevel multi-window management (`amice-toplevel`)**, a **private D-Bus session and agent keyring**, a **unified window-aware UI inspector (CDP + AT-SPI2)**, an **interactive desktop shell (Dock + Window Switcher + App List + Search Bar)**, and **coordinate-free semantic input drivers**.
 
 ---
 
@@ -37,18 +37,20 @@ Unlike traditional browser-only automation or fragile vision-based screenshot lo
 - **Multi-Field Weighted Scoring**: Ranks applications by matching query against display `Name`, `GenericName` (e.g. "Web Browser", "Text Editor"), `Exec` command, desktop file stem, `Keywords`, `Categories`, and descriptions.
 - **Direct Launch Option**: `display_search(query="...", launch_first=True)` finds the top match and immediately launches it in a single operation.
 
-### 4. Interactive Desktop Shell (Dock & App List in the Window)
-- **Visual Desktop Overlay (`window/shell.py`)**: Runs directly inside the nested Wayland window:
+### 4. Interactive Desktop Shell & Multi-Window Management
+- **Background Layer-Shell Desktop (`window/shell.py`)**: Anchors cleanly beneath application windows (`GtkLayerShell.Layer.BOTTOM` under `labwc`), surfacing automatically whenever windows float or minimize:
   - **Top Search Bar**: Instant real-time filtering across all installed applications.
   - **Category Pills**: Quick category filtering (`All`, `Development`, `Internet`, `Office`, `Graphics`, `Media`, `System`, `Utilities`).
-  - **App Grid (App List)**: Responsive multi-column grid of application tiles with real system icons (97%+ automatic resolution).
-  - **Floating Bottom Dock**: Centered dock with pinned application favorites and a 9-dots "Show Applications" toggle button.
-- **100% AT-SPI2 Semantic Accessibility**: All shell buttons, dock icons, app tiles, and search entries export full accessibility nodes, allowing agents to click icons or type in search semantically via `display_insta_click()`.
+  - **App Grid (App List)**: Responsive multi-column grid of application tiles with real system icons.
+  - **Live Running-Windows Strip**: Dedicated pill bar above the stationary Dock displaying active, maximized (`[□]`), and minimized (`[—]`) windows for one-click focus/restore/minimize toggling.
+  - **Stationary Bottom Dock**: Centered pinned favorite launchers paired with the 9-dots "Show Applications" toggle.
+- **Compositor Multi-Window Sensing & Control (`window/wm.py`, `bin/amice-toplevel`)**: Direct `zwlr_foreign_toplevel_manager_v1` integration supporting `minimize`, `unminimize`, `maximize`, `unmaximize`, `restore`, `fullscreen`, `focus`, `close`, and `minimize_all`, while sensing `minimized`, `maximized`, `activated`, `visible`, `occluded`, and centered floating screen bounding boxes.
+- **100% AT-SPI2 Semantic Accessibility**: All shell buttons, dock icons, running-window pills, app tiles, and search entries export full accessibility nodes, allowing agents to click icons or type in search semantically via `display_insta_click()`.
 
 ### 5. Multi-Engine Unified Inspector & Semantic Input
-- **Unified Routing (`inspector/unified.py`)**: Dynamically routes queries to the optimal engine:
-  - **CDP Inspector (`inspector/cdp.py`)**: High-speed DOM tree extraction, bounding box computation, tab lifecycle management, and off-screen element auto-scroll for web browsers.
-  - **AT-SPI2 Inspector (`inspector/atspi.py`)**: Universal Linux accessibility tree inspection for native GTK, Qt, Gecko, and Electron applications.
+- **Window-Aware Unified Routing (`inspector/unified.py`)**: Automatically targets the active foreground window (falling back to the desktop shell when all app windows are minimized), shifts centered floating window coordinates into global screen space, blocks/warns on minimized targets instead of issuing stale blind clicks, and merges button/layout color extraction (`theme`, `background`, `surface`, `accent`, `foreground`, `border`) directly alongside text and coordinate discovery:
+  - **CDP Inspector (`inspector/cdp.py`)**: High-speed DOM tree extraction, CSS computed color resolution, bounding box computation, tab lifecycle management, and off-screen element auto-scroll for web browsers.
+  - **AT-SPI2 Inspector (`inspector/atspi.py`)**: Universal Linux accessibility tree inspection for native GTK, Qt, Gecko, and Electron applications, filtering out unmapped `INT32_MIN` widget sentinel extents and paired with in-memory `grim` PPM compositor pixel sampling for native widget and window layout colors.
 - **Off-Screen Auto-Scroll**: When clicking elements marked `in_viewport: false`, `amice` automatically scrolls the target into the center of the viewport before dispatching pointer events.
 - **Pure Wayland Virtual Input (`input/driver.py`)**: Direct virtual pointer and keyboard automation using Wayland protocols (`wlrctl`, `wtype`), keeping the host mouse and keyboard completely undisturbed.
 
@@ -62,25 +64,34 @@ Unlike traditional browser-only automation or fragile vision-based screenshot lo
 
 ```
 amice/
+├── VERSION                     # Single source of truth for semantic version (0.2.0)
+├── CHANGELOG.md                # Release notes following Keep a Changelog + SemVer
 ├── README.md                   # Complete architectural guide & documentation
-├── window/                     # Session management & desktop execution
-│   ├── display.py              # Wayland compositor lifecycle, private D-Bus & keyring
+├── bin/                        # Native Wayland & MCP utilities (wlrctl, amice-toplevel, amice-mcp)
+├── window/                     # Session management, WM & desktop execution
+│   ├── display.py              # Wayland compositor lifecycle (labwc/cage), D-Bus activation & keyring
+│   ├── wm.py                   # Foreign-toplevel window manager & window-state/bbox sensor
 │   ├── launcher.py             # Universal runtime detection, XDG search pipeline & sandbox launcher
-│   ├── shell.py                # Native Desktop Shell (Dock + App List + Search Bar)
+│   ├── shell.py                # Native Desktop Shell (Window Strip + Dock + App Grid + Search Bar)
+│   ├── assets/                 # Desktop assets (wallpaper_tahoe_blue.png)
 │   ├── keyring.py              # Isolated in-project SecretService / GNOME Keyring daemon
 │   ├── notify.py               # Headless notification daemon (org.freedesktop.Notifications)
+│   ├── protocols/              # Wayland protocol XML specifications
+│   ├── src/                    # C helper sources (amice_toplevel.c)
 │   └── apps.json               # Optional user override registry (defaults to empty {})
 ├── inspector/                  # Multi-engine layout & control inspection
-│   ├── unified.py              # Unified inspector router
+│   ├── unified.py              # Window-aware unified inspector router
 │   ├── atspi.py                # Universal Linux AT-SPI2 accessibility tree inspector
 │   └── cdp.py                  # Chrome DevTools Protocol DOM & tab inspector
 ├── input/                      # Wayland virtual input automation
 │   └── driver.py               # Semantic & coordinate pointer/keyboard driver (wlrctl, wtype)
 ├── mcp/                        # FastMCP tools interface
-│   └── server.py               # MCP tool definitions
+│   ├── server.py               # Stdio MCP tool definitions
+│   └── install.py              # Antigravity connector & mcp_config.json installer
 └── storage/                    # Strictly isolated in-project storage
     ├── dock.json               # Pinned dock application configuration
     ├── display.json            # Active display runtime state & PIDs
+    ├── labwc/                  # Generated isolated labwc rc.xml & theme configuration
     ├── keyrings/               # Isolated GNOME Keyring storage
     ├── profiles/               # Per-app sandboxed user data & profiles
     └── logs/                   # Notifications, compositor logs, screenshots
@@ -92,10 +103,12 @@ amice/
 
 The `amice` server exposes a rich suite of MCP tools for agent automation:
 
-### Desktop Lifecycle & Search
+### Desktop Lifecycle, Multi-Window & Search
 | Tool | Arguments | Description |
 |---|---|---|
-| `display_status` | *none* | Return active display PID, Wayland socket, D-Bus bus, and running metadata. |
+| `display_status` | *none* | Return active compositor, display PID, Wayland socket, D-Bus bus, and live window summary. |
+| `display_windows` | *none* | Sense all open windows with `minimized`, `maximized`, `activated`, `fullscreen`, `visible`, `occluded`, and `bbox`. |
+| `display_window` | `action`, `window=""`, `window_id=None`, `app=""` | Run `minimize`, `unminimize`, `maximize`, `unmaximize`, `restore`, `fullscreen`, `focus`, `close`, `minimize_all`, `toggle_minimize`, `toggle_maximize`. |
 | `display_start` | `command=""` | Start the nested Wayland display (defaults to Desktop Shell with Dock & App List). |
 | `display_stop` | *none* | Gracefully terminate the nested display, private bus, and child applications. |
 | `display_launch` | `command` | Launch an application by human name, command, or desktop entry. |
@@ -107,8 +120,8 @@ The `amice` server exposes a rich suite of MCP tools for agent automation:
 ### UI Inspection & Semantic Interaction
 | Tool | Arguments | Description |
 |---|---|---|
-| `display_elements` | `app=""`, `query=""`, `limit=60`, `in_viewport_only=False` | Inspect interactive UI elements (names, roles, bounding boxes, centers). |
-| `display_insta_click` | `name`, `app=""`, `action="click"`, `text=""`, `nth=0` | Locate element by name, auto-scroll into view if offscreen, and click/type. |
+| `display_elements` | `app=""`, `query=""`, `limit=60`, `in_viewport_only=False`, `include_colors=True` | Inspect interactive UI elements on the target or foreground window with window-state sensing, button colors, and layout colors. |
+| `display_insta_click` | `name`, `app=""`, `action="click"`, `text=""`, `nth=0` | Locate element by name, auto-scroll into view, block/warn if minimized, and click/type. |
 | `display_tabs` | `action="list"`, `target_id=""`, `url=""` | Manage browser tabs (`list`, `switch`, `new`, `close`, `navigate`). |
 | `display_scroll` | `dy=10`, `dx=0` | Scroll pointer vertically (`dy`, positive=down) or horizontally (`dx`). |
 | `display_screenshot` | `output_path=""` | Capture display screenshot via `grim` to specified path or `storage/logs/`. |
@@ -170,7 +183,21 @@ display_tabs(action="switch", target_id=new_tab["tab"]["id"])
 display_tabs(action="close", target_id=new_tab["tab"]["id"])
 ```
 
-### 4. Dock & App Grid Management
+### 4. Multi-Window Management & State Sensing
+```python
+# Inspect all open windows with minimized/maximized/active/occluded states
+wins = display_windows()
+
+# Maximize, unmaximize, minimize, or switch focus between windows
+display_window(action="maximize", app="firefox")
+display_window(action="minimize", app="firefox")
+display_window(action="focus", app="chromium")
+
+# Minimize all windows to inspect/use the desktop shell or restore from the dock
+display_window(action="minimize_all")
+```
+
+### 5. Dock & App Grid Management
 ```python
 # Query current dock configuration
 dock = display_dock(action="list")
@@ -189,7 +216,7 @@ dev_apps = display_applist(category="Development")
 ### System Dependencies (Ubuntu / Debian)
 ```bash
 sudo apt update
-sudo apt install -y cage wlrctl wtype grim dbus-x11 gnome-keyring python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0
+sudo apt install -y labwc cage wlrctl wtype grim dbus-x11 gnome-keyring python3-gi gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1 gir1.2-atspi-2.0 libwayland-dev wayland-protocols
 ```
 
 ### Python Dependencies
@@ -199,10 +226,13 @@ pip install websocket-client
 pip install fastmcp
 ```
 
-### Starting the Server
+### Starting & Registering the MCP Server
 ```bash
-# Run FastMCP server directly
-python3 -m mcp.server
+# Register ~/.local/bin/amice-connector and ~/.gemini/config/mcp_config.json automatically
+python3 -m mcp.install
+
+# Or invoke the stdio MCP entrypoint directly
+./bin/amice-mcp
 
 # Or start the desktop shell directly in the nested display
 python3 -m window.display start

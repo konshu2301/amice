@@ -47,6 +47,7 @@ class AgentKeyring:
                 "--control-directory=" + str(self.keyrings_dir / "control")
             ],
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True

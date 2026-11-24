@@ -106,6 +106,7 @@ class AgentNotifier:
         self.proc = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), self.bus_address, str(self.log_path)],
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True

@@ -138,17 +138,52 @@ def get_existing_sockets() -> set:
 def start_display_bus() -> Dict[str, any]:
     """Start a private, persistent session D-Bus daemon for the display."""
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    bus_env = os.environ.copy()
+    bus_env.pop("DISPLAY", None)
+    bus_env.pop("WAYLAND_DISPLAY", None)
     r = subprocess.run(
         ["dbus-daemon", "--session", "--fork", "--print-address=1", "--print-pid=1"],
+        env=bus_env,
         capture_output=True,
         text=True,
-        timeout=10
+        timeout=10,
     )
     parts = r.stdout.split()
     if r.returncode != 0 or len(parts) < 2:
         raise RuntimeError(f"Failed to start private display D-Bus session: {r.stderr}")
 
     return {"address": parts[0], "pid": int(parts[1])}
+
+
+def _update_bus_activation_env(
+    bus_address: str,
+    wayland_socket: str,
+    a11y_address: Optional[str] = None,
+) -> None:
+    """Propagate nested WAYLAND_DISPLAY and AT-SPI env into private D-Bus service activation."""
+    updater = shutil.which("dbus-update-activation-environment")
+    if not updater or not bus_address:
+        return
+    env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=bus_address)
+    env.pop("DISPLAY", None)
+    updates = [
+        f"WAYLAND_DISPLAY={wayland_socket}",
+        "XDG_SESSION_TYPE=wayland",
+        "GDK_BACKEND=wayland",
+        "QT_QPA_PLATFORM=wayland",
+        f"XDG_DATA_HOME={STORAGE_DIR / 'data'}",
+        "ACCESSIBILITY_ENABLED=1",
+        "GNOME_ACCESSIBILITY=1",
+        "QT_ACCESSIBILITY=1",
+        "QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1",
+        "NO_AT_BRIDGE=0",
+    ]
+    if a11y_address:
+        updates.append(f"AT_SPI_BUS_ADDRESS={a11y_address}")
+    try:
+        subprocess.run([updater, *updates], env=env, capture_output=True, timeout=5)
+    except Exception:
+        pass
 
 
 def start_display_a11y(session_bus_address: str) -> Dict[str, Any]:
@@ -161,6 +196,7 @@ def start_display_a11y(session_bus_address: str) -> Dict[str, Any]:
     proc = subprocess.Popen(
         [a11y_bin, "--launch-immediately"],
         env=env,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
@@ -259,6 +295,7 @@ def start(
         proc = subprocess.Popen(
             comp_cmd,
             env=comp_env,
+            stdin=subprocess.DEVNULL,
             stdout=comp_log,
             stderr=comp_log,
             start_new_session=True,
@@ -285,6 +322,8 @@ def start(
         agent_keyring.stop()
         _cleanup_daemons(a11y_info.get("pid"), bus["pid"])
         return {"ok": False, "error": f"Could not detect active Wayland socket for {comp_name}"}
+
+    _update_bus_activation_env(bus["address"], assigned_socket, a11y_info.get("address"))
 
     state = {
         "pid": proc.pid,

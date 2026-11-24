@@ -119,10 +119,16 @@ class AtspiInspector:
         csd_roles = {"header bar", "title bar", "page tab list"}
         wm_btn_names = {"minimize", "maximize", "restore", "close"}
         queue = [win_node]
-        for _ in range(4):
+        seen = 0
+        for _ in range(18):
+            if not queue or seen >= 2000:
+                break
             next_level = []
             for node in queue:
                 for i in range(node.get_child_count()):
+                    seen += 1
+                    if seen >= 1500:
+                        break
                     try:
                         ch = node.get_child_at_index(i)
                     except Exception:
@@ -189,11 +195,13 @@ class AtspiInspector:
     def _get_bbox(node: Any) -> Dict[str, int]:
         try:
             rect = node.get_extents(Atspi.CoordType.SCREEN)
-            # On Wayland with GTK4/Libadwaita, SCREEN extents can return (0, 0) while WINDOW gives exact position
-            if rect.x == 0 and rect.y == 0:
+            # Fall back to WINDOW coordinates when Wayland reports (0, 0) or INT32_MIN sentinel
+            if (rect.x == 0 and rect.y == 0) or rect.x <= -100000 or rect.y <= -100000:
                 win_rect = node.get_extents(Atspi.CoordType.WINDOW)
-                if win_rect.x != 0 or win_rect.y != 0:
+                if win_rect.x > -100000 and win_rect.y > -100000 and (win_rect.x != 0 or win_rect.y != 0):
                     rect = win_rect
+            if rect.x <= -100000 or rect.y <= -100000:
+                return {"x": 0, "y": 0, "w": 0, "h": 0}
             return {"x": rect.x, "y": rect.y, "w": rect.width, "h": rect.height}
         except Exception:
             return {"x": 0, "y": 0, "w": 0, "h": 0}
@@ -279,6 +287,7 @@ class AtspiInspector:
             if is_candidate and bbox["w"] > 0 and bbox["h"] > 0:
                 cx = bbox["x"] + bbox["w"] // 2
                 cy = bbox["y"] + bbox["h"] // 2
+                in_viewport = ("SHOWING" in states and bbox["x"] + bbox["w"] > 0 and bbox["y"] + bbox["h"] > 0)
                 results.append({
                     "id": element_id,
                     "name": name,
@@ -287,6 +296,7 @@ class AtspiInspector:
                     "bbox": [bbox["x"], bbox["y"], bbox["w"], bbox["h"]],
                     "center": [cx, cy],
                     "states": states,
+                    "in_viewport": in_viewport,
                     "depth": depth,
                 })
                 element_id += 1
@@ -333,6 +343,9 @@ class AtspiInspector:
             elif q in desc:
                 desc_matches.append(el)
 
+        exact_matches.sort(key=lambda el: not el.get("in_viewport", True))
+        name_matches.sort(key=lambda el: not el.get("in_viewport", True))
+        desc_matches.sort(key=lambda el: not el.get("in_viewport", True))
         return exact_matches + name_matches + desc_matches
 
     def find_element(

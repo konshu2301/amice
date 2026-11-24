@@ -8,6 +8,7 @@ activated, fullscreen) with launcher metadata and AT-SPI2 geometry.
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -91,12 +92,18 @@ def is_toplevel_supported(wayland_socket: Optional[str] = None) -> bool:
     return bool(res.get("supported") and res.get("ok"))
 
 
+_VENDOR_TOKENS = frozenset({"org", "com", "net", "io", "gnome", "kde", "xfce", "gtk", "app", "desktop", "snap"})
+
+
 def _match_meta_for_window(win: Dict[str, Any], metas: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Match a Wayland toplevel window against recorded launcher metadata cleanly."""
     app_id = (win.get("app_id") or "").lower()
     title = (win.get("title") or "").lower()
     if not metas:
         return {}
+
+    id_tokens = {t for t in re.split(r"[-_.]+", app_id) if len(t) >= 3 and t not in _VENDOR_TOKENS}
+    title_tokens = {t for t in re.split(r"[\s\-_.:]+", title) if len(t) >= 3 and t not in _VENDOR_TOKENS}
 
     best_score = 0
     best_meta: Dict[str, Any] = {}
@@ -106,15 +113,19 @@ def _match_meta_for_window(win: Dict[str, Any], metas: List[Dict[str, Any]]) -> 
         app_name = (m.get("app") or "").lower()
         if not app_name or app_name == "python3":
             continue
-        stem = app_name.split("-")[0].split("_")[0]
+        app_tokens = [t for t in re.split(r"[-_.]+", app_name) if len(t) >= 3 and t not in _VENDOR_TOKENS]
+        distinctive = app_tokens[-1] if app_tokens else app_name
+
         score = 0
         if app_id == app_name:
             score = 100
         elif app_id and (app_name in app_id or app_id in app_name):
             score = 80
-        elif stem and len(stem) >= 3 and stem in app_id:
-            score = 60
-        elif stem and len(stem) >= 3 and stem in title:
+        elif id_tokens and any(t in id_tokens for t in app_tokens):
+            score = 65
+        elif distinctive and len(distinctive) >= 3 and distinctive in app_id:
+            score = 55
+        elif title_tokens and any(t in title_tokens for t in app_tokens):
             score = 40
         if score > best_score:
             best_score = score

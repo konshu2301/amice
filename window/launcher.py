@@ -184,6 +184,62 @@ def resolve_snap_internal_binary(cmd_name: str) -> Optional[str]:
     return None
 
 
+def resolve_desktop_entry(name_query: str) -> Optional[List[str]]:
+    """
+    Look up standard XDG .desktop application entries across system and user directories.
+    Resolves human app names, desktop file stems, or TryExec binaries to their executable command.
+    """
+    search_dirs = [
+        Path.home() / ".local/share/applications",
+        Path("/usr/share/applications"),
+        Path("/var/lib/snapd/desktop/applications"),
+        Path("/var/lib/flatpak/exports/share/applications"),
+    ]
+    q = name_query.lower().strip().replace(" ", "").replace("-", "").replace("_", "")
+    candidates = []
+    for d in search_dirs:
+        if not d.exists():
+            continue
+        for df in d.glob("*.desktop"):
+            try:
+                text = df.read_text(errors="ignore")
+                name_m = re.search(r"(?m)^Name=(.+)$", text)
+                exec_m = re.search(r"(?m)^Exec=([^\n]+)$", text)
+                try_m = re.search(r"(?m)^TryExec=([^\n]+)$", text)
+                if not exec_m:
+                    continue
+                app_name = name_m.group(1).strip() if name_m else df.stem
+                try_exec = try_m.group(1).strip() if try_m else ""
+                raw_exec = exec_m.group(1).strip()
+                clean_args = re.sub(r"%[a-zA-Z]", "", raw_exec).strip().split()
+                if not clean_args:
+                    continue
+
+                stem_clean = df.stem.lower().replace("-", "").replace("_", "").replace(".", "")
+                app_clean = app_name.lower().replace(" ", "").replace("-", "").replace("_", "")
+                try_clean = try_exec.lower().replace("-", "").replace("_", "")
+
+                score = 0
+                if q == stem_clean or q == app_clean or q == try_clean:
+                    score = 100
+                elif stem_clean.endswith(q) or app_clean == q or try_clean == q:
+                    score = 90
+                elif q in stem_clean or q in app_clean or q in try_clean:
+                    score = 60
+                elif stem_clean in q or app_clean in q or (try_clean and try_clean in q):
+                    score = 50
+
+                if score > 0:
+                    candidates.append((score, clean_args))
+            except Exception:
+                pass
+
+    if candidates:
+        candidates.sort(key=lambda x: -x[0])
+        return candidates[0][1]
+    return None
+
+
 def detect_runtime_from_binary(exe_path: str) -> RuntimeType:
     """Dynamically inspect an executable file to determine its runtime family."""
     try:
@@ -335,6 +391,14 @@ def prepare_command(
 
     cmd = list(cmd)
     raw_exe = cmd[0]
+
+    # If raw command is not an existing file or on PATH, resolve via XDG desktop entries
+    if not shutil.which(raw_exe) and not Path(raw_exe).exists():
+        resolved_cmd = resolve_desktop_entry(raw_exe)
+        if resolved_cmd:
+            cmd = resolved_cmd + cmd[1:]
+            raw_exe = cmd[0]
+
     used_ports = used_ports or set()
 
     # Resolve application specification

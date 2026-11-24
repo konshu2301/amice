@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Union
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -78,12 +78,7 @@ class WaylandInputDriver:
         """
         Click mouse button at current position or specified (x, y).
         Buttons: 'left', 'right', 'middle'.
-        Also supports click(x, y) positional arguments.
         """
-        if isinstance(button, (int, float)):
-            x, y = int(button), int(x) if x is not None else None
-            button = "left"
-
         if x is not None and y is not None:
             self.move_to(x, y)
             time.sleep(0.05)
@@ -173,10 +168,12 @@ class WaylandInputDriver:
         move the pointer to its center, and click it.
         Also accepts a previously located element dict with 'center'.
         """
+        from inspector.unified import UnifiedInspector
+
+        inspector = None
         if isinstance(query, dict) and "center" in query:
             elem = query
         else:
-            from inspector.unified import UnifiedInspector
             inspector = UnifiedInspector()
             elem = inspector.find_element(str(query), role=role, app_name=app_name)
             if not elem:
@@ -185,9 +182,7 @@ class WaylandInputDriver:
         # If element is marked offscreen, scroll it into view before clicking
         if elem.get("in_viewport") is False:
             try:
-                from inspector.unified import UnifiedInspector
-                u = UnifiedInspector()
-                u.scroll_into_view(elem)
+                (inspector or UnifiedInspector()).scroll_into_view(elem)
                 time.sleep(0.05)
             except Exception:
                 pass

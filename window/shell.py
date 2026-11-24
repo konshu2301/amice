@@ -13,17 +13,14 @@ Provides an interactive graphical desktop environment inside cage:
 import json
 import os
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import gi
 gi.require_version("Gtk", "3.0")
-gi.require_version("Gdk", "3.0")
 from gi.repository import Gtk, Gdk, GdkPixbuf, GLib
 
 from window.launcher import (
-    PROJECT_ROOT,
     STORAGE_DIR,
     prepare_command,
     get_installed_applications,
@@ -315,10 +312,12 @@ class DesktopShellWindow(Gtk.Window):
         self.app_grid_visible = True
         self._pending_scroll_dy = 0.0
         self._scroll_timer_id: Optional[int] = None
+        self._dock_mtime: Optional[float] = None
 
         self._setup_css()
         self._build_ui()
         self._populate_grid(self.all_apps)
+        GLib.timeout_add_seconds(2, self._check_dock_reload)
 
         self.connect("key-press-event", self._on_key_press)
         self.connect("destroy", Gtk.main_quit)
@@ -418,11 +417,22 @@ class DesktopShellWindow(Gtk.Window):
 
         self._build_dock()
 
+    def _check_dock_reload(self) -> bool:
+        """Refresh dock buttons when storage/dock.json changes externally."""
+        try:
+            mtime = DOCK_CONFIG_FILE.stat().st_mtime if DOCK_CONFIG_FILE.exists() else None
+            if mtime != self._dock_mtime:
+                self._build_dock()
+        except OSError:
+            pass
+        return True
+
     def _build_dock(self):
         # Clear existing dock buttons
         for child in self.dock_box.get_children():
             self.dock_box.remove(child)
 
+        self._dock_mtime = DOCK_CONFIG_FILE.stat().st_mtime if DOCK_CONFIG_FILE.exists() else None
         dock_apps = load_dock_config()
         for app in dock_apps:
             btn = Gtk.Button()
@@ -435,7 +445,7 @@ class DesktopShellWindow(Gtk.Window):
             accessible = btn.get_accessible()
             if accessible:
                 accessible.set_name(app["name"])
-            btn.connect("clicked", self._on_app_clicked, app)
+            btn.connect("clicked", lambda _b, a: self.launch_app(a), app)
             self.dock_box.pack_start(btn, False, False, 0)
 
         # Separator before App Grid button
@@ -491,7 +501,7 @@ class DesktopShellWindow(Gtk.Window):
             if accessible:
                 accessible.set_name(app["name"])
 
-            btn.connect("clicked", self._on_app_clicked, app)
+            btn.connect("clicked", lambda _b, a: self.launch_app(a), app)
             self.flowbox.add(btn)
 
         self.flowbox.show_all()
@@ -565,9 +575,6 @@ class DesktopShellWindow(Gtk.Window):
         else:
             self.top_box.hide()
             self.scrolled.hide()
-
-    def _on_app_clicked(self, button: Gtk.Button, app: Dict[str, Any]):
-        self.launch_app(app)
 
     def launch_app(self, app: Dict[str, Any]):
         """Launch application into the amice Wayland display environment."""

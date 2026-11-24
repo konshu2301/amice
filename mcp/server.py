@@ -9,6 +9,7 @@ Exposes tools for the agent to:
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -105,10 +106,17 @@ def display_search_apps(
     return display_search(query=query, category=category, limit=limit, launch_first=launch_first, refresh=refresh)
 
 
+def _parse_command(command: str) -> List[str]:
+    """Parse a command string, defaulting to the amice desktop shell entrypoint when blank."""
+    stripped = (command or "").strip()
+    if not stripped or stripped == "shell":
+        return [sys.executable, "-m", "window.shell"]
+    return shlex.split(stripped)
+
+
 def display_start(command: str = "") -> Dict[str, Any]:
     """Start the nested amice Wayland display compositor (defaults to Desktop Shell with Dock & App List)."""
-    cmd = command.split() if command.strip() else ["shell"]
-    return display.start(command=cmd)
+    return display.start(command=_parse_command(command))
 
 
 def display_launch(command: str) -> Dict[str, Any]:
@@ -116,37 +124,33 @@ def display_launch(command: str) -> Dict[str, Any]:
     Launch an application in the amice display.
     If the display is not running, starts the display with this application.
     """
-    if command.strip() == "shell":
-        cmd = [sys.executable, "-m", "window.shell"]
-    else:
-        cmd = command.split() if command.strip() else ["shell"]
-
+    cmd = _parse_command(command)
     st = display.status()
     if not st.get("running"):
         return display.start(command=cmd)
-    
+
     # If display is already running, spawn the app in the existing display environment
-    from window.launcher import prepare_command
-    host_bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS") or f"unix:path=/run/user/{os.getuid()}/bus"
-    argv, env, meta = prepare_command(cmd, wayland_socket=st.get("socket", "wayland-1"))
-    cage_env = os.environ.copy()
-    cage_env.update(env)
-    cage_env["WAYLAND_DISPLAY"] = st.get("socket", "wayland-1")
-    cage_env["AMICE_HOST_DBUS_ADDRESS"] = host_bus
-    if st.get("bus", {}).get("address"):
-        cage_env["AMICE_PRIVATE_DBUS_ADDRESS"] = st["bus"]["address"]
+    from window.launcher import prepare_command, resolve_host_dbus_address
+    host_bus = resolve_host_dbus_address()
+    private_bus = st.get("bus", {}).get("address")
+    private_a11y = st.get("a11y", {}).get("address")
+    argv, env, meta = prepare_command(
+        cmd,
+        wayland_socket=st.get("socket", "wayland-1"),
+        host_bus=host_bus,
+        private_bus=private_bus,
+        private_a11y=private_a11y,
+    )
+    proc_env = os.environ.copy()
+    proc_env.update(env)
+    proc_env["AMICE_HOST_DBUS_ADDRESS"] = host_bus
+    if private_bus:
+        proc_env["AMICE_PRIVATE_DBUS_ADDRESS"] = private_bus
+    if private_a11y:
+        proc_env["AMICE_PRIVATE_A11Y_ADDRESS"] = private_a11y
+    proc_env.pop("DISPLAY", None)
 
-    if not (meta.get("is_snap") or meta.get("is_flatpak")):
-        if st.get("bus", {}).get("address"):
-            cage_env["DBUS_SESSION_BUS_ADDRESS"] = st["bus"]["address"]
-        if st.get("a11y", {}).get("address"):
-            cage_env["AT_SPI_BUS_ADDRESS"] = st["a11y"]["address"]
-    else:
-        cage_env["DBUS_SESSION_BUS_ADDRESS"] = host_bus
-        cage_env["AT_SPI_BUS_ADDRESS"] = f"unix:path=/run/user/{os.getuid()}/at-spi/bus_0"
-
-    cage_env.pop("DISPLAY", None)
-    proc = subprocess.Popen(argv, env=cage_env, start_new_session=True)
+    proc = subprocess.Popen(argv, env=proc_env, start_new_session=True)
     display.register_launched_app(argv, meta)
     return {
         "ok": True,
@@ -155,7 +159,7 @@ def display_launch(command: str) -> Dict[str, Any]:
         "profile_dir": meta.get("profile_dir"),
         "socket": st.get("socket"),
         "debug_port": meta.get("debug_port"),
-        "debug_protocol": meta.get("debug_protocol")
+        "debug_protocol": meta.get("debug_protocol"),
     }
 
 
@@ -205,7 +209,9 @@ def display_dock(
             return {"ok": False, "error": f"Application '{launch}' not found in dock"}
         return display_launch(matched["exec"])
     elif action == "add" or add:
-        target = add or launch
+        target = add.strip()
+        if not target:
+            return {"ok": False, "error": "Specify 'add' application name to pin"}
         matches = search_applications(target, limit=1)
         if not matches:
             return {"ok": False, "error": f"Cannot find application '{target}' to pin"}
@@ -215,10 +221,13 @@ def display_dock(
             DOCK_CONFIG_FILE.write_text(json.dumps(items, indent=2), encoding="utf-8")
         return {"ok": True, "pinned": new_app["name"], "dock_count": len(items)}
     elif action == "remove" or remove:
-        tgt = (remove or launch).lower().strip()
+        target = remove.strip()
+        if not target:
+            return {"ok": False, "error": "Specify 'remove' application name to unpin"}
+        tgt = target.lower()
         filtered = [it for it in items if tgt != it["name"].lower() and tgt != it["id"].lower()]
         DOCK_CONFIG_FILE.write_text(json.dumps(filtered, indent=2), encoding="utf-8")
-        return {"ok": True, "removed": remove, "dock_count": len(filtered)}
+        return {"ok": True, "removed": target, "dock_count": len(filtered)}
     else:
         return {"ok": False, "error": f"Unknown dock action '{action}'"}
 

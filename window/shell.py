@@ -1,0 +1,618 @@
+"""
+window.shell - Native desktop shell (Dock & App List) for the amice isolated display.
+
+Provides an interactive graphical desktop environment inside cage:
+1. Search Bar: Real-time search filter connected to the desktop search pipeline.
+2. Category Filters: Category pills (All, Internet, Development, Office, Graphics, Media, Utilities, System).
+3. App List (App Grid): Responsive grid of all installed applications with real system icons and names.
+4. Floating Bottom Dock: Centered dock with pinned application favorites and the 9-dots "Show Applications" toggle.
+5. 100% AT-SPI2 Accessible: Full accessibility hierarchy so agents can discover and click dock icons,
+   app grid tiles, and the search bar semantically via display_elements() and display_insta_click().
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib
+
+from window.launcher import (
+    PROJECT_ROOT,
+    STORAGE_DIR,
+    prepare_command,
+    get_installed_applications,
+    search_applications,
+)
+from window.display import register_launched_app
+
+DOCK_CONFIG_FILE = STORAGE_DIR / "dock.json"
+
+SHELL_CSS = b"""
+* {
+    transition: none;
+}
+
+window, scrolledwindow, scrolledwindow > viewport, viewport, flowbox, flowboxchild {
+    background-color: #11111b;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}
+
+undershoot, overshoot {
+    background: none;
+    background-image: none;
+    box-shadow: none;
+}
+
+flowboxchild {
+    padding: 0;
+    margin: 0;
+}
+
+scrollbar {
+    background-color: #11111b;
+    background-image: none;
+    border: none;
+    margin: 2px;
+}
+
+scrollbar slider {
+    background-color: #313244;
+    background-image: none;
+    border-radius: 4px;
+    min-width: 6px;
+}
+
+scrollbar slider:hover {
+    background-color: #585b70;
+}
+
+.search-container {
+    padding: 16px 24px 8px 24px;
+    background-color: #11111b;
+}
+
+entry.search-bar {
+    background-color: #242535;
+    background-image: none;
+    color: #cdd6f4;
+    caret-color: #89b4fa;
+    border-radius: 24px;
+    border: 1px solid #313244;
+    padding: 10px 20px;
+    font-size: 15px;
+    box-shadow: none;
+}
+
+entry.search-bar:focus {
+    border: 1px solid #89b4fa;
+    background-color: #2b2c40;
+}
+
+.category-bar {
+    padding: 6px 20px 12px 20px;
+    background-color: #11111b;
+}
+
+button.category-pill {
+    background-color: #1e1e2e;
+    background-image: none;
+    color: #a6adc8;
+    border-radius: 14px;
+    border: 1px solid #313244;
+    padding: 4px 12px;
+    font-size: 12px;
+    box-shadow: none;
+    text-shadow: none;
+}
+
+button.category-pill:hover {
+    background-color: #313244;
+    color: #cdd6f4;
+}
+
+button.category-pill:checked, button.category-pill.active {
+    background-color: #89b4fa;
+    background-image: none;
+    color: #11111b;
+    border-color: #89b4fa;
+    font-weight: bold;
+}
+
+button.category-pill:checked label, button.category-pill.active label {
+    color: #11111b;
+}
+
+.grid-scroll {
+    background-color: #11111b;
+    background-image: none;
+    border: none;
+}
+
+button.app-tile {
+    background-color: #181825;
+    background-image: none;
+    border: 1px solid transparent;
+    border-radius: 14px;
+    padding: 12px 8px;
+    margin: 4px;
+    box-shadow: none;
+    text-shadow: none;
+}
+
+button.app-tile:hover {
+    background-color: #26263a;
+    border: 1px solid #313244;
+}
+
+button.app-tile:active {
+    background-color: #313244;
+}
+
+.app-title {
+    color: #cdd6f4;
+    font-size: 12px;
+    margin-top: 6px;
+    font-weight: 500;
+}
+
+.dock-outer {
+    padding-bottom: 16px;
+    background-color: #11111b;
+}
+
+.dock-container {
+    background-color: #1e1e2e;
+    background-image: none;
+    border-radius: 28px;
+    border: 1px solid #313244;
+    padding: 8px 16px;
+    box-shadow: none;
+}
+
+button.dock-button {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 18px;
+    padding: 6px;
+    margin: 0 3px;
+    box-shadow: none;
+}
+
+button.dock-button:hover {
+    background-color: #313244;
+}
+
+button.dock-button:active {
+    background-color: #45475a;
+}
+
+.dock-separator {
+    background-color: #313244;
+    min-width: 1px;
+    margin: 6px 6px;
+}
+"""
+
+
+def load_dock_config() -> List[Dict[str, Any]]:
+    """Load pinned dock items from storage/dock.json or dynamically populate defaults."""
+    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    if DOCK_CONFIG_FILE.exists():
+        try:
+            return json.loads(DOCK_CONFIG_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    # Discover functional roles dynamically on the machine
+    default_roles = ["browser", "terminal", "code", "files", "calculator", "settings"]
+    dock_items = []
+    seen = set()
+    for role in default_roles:
+        matches = search_applications(role, limit=1)
+        if matches and matches[0]["id"] not in seen:
+            dock_items.append(matches[0])
+            seen.add(matches[0]["id"])
+
+    try:
+        DOCK_CONFIG_FILE.write_text(json.dumps(dock_items, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+    return dock_items
+
+
+class IconResolver:
+    """Resolves and caches desktop application icons via Gtk.IconTheme and GdkPixbuf."""
+
+    def __init__(self, size: int = 48):
+        self.size = size
+        self.theme = Gtk.IconTheme.get_default()
+        for icon_dir in [
+            Path.home() / ".local/share/icons",
+            Path("/var/lib/flatpak/exports/share/icons"),
+            Path.home() / ".local/share/flatpak/exports/share/icons",
+            Path("/usr/share/pixmaps"),
+        ]:
+            if icon_dir.exists():
+                self.theme.append_search_path(str(icon_dir))
+        self.cache: Dict[str, Optional[GdkPixbuf.Pixbuf]] = {}
+
+    def resolve(self, icon_name_or_path: str, size: Optional[int] = None) -> GdkPixbuf.Pixbuf:
+        sz = size or self.size
+        cache_key = f"{icon_name_or_path}_{sz}"
+        if cache_key in self.cache:
+            res = self.cache[cache_key]
+            if res:
+                return res
+
+        pix = None
+        if icon_name_or_path:
+            if icon_name_or_path.startswith("/"):
+                p = Path(icon_name_or_path)
+                if p.exists():
+                    try:
+                        pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(p), sz, sz, True)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    pix = self.theme.load_icon(icon_name_or_path, sz, Gtk.IconLookupFlags.FORCE_SIZE)
+                except Exception:
+                    # Try stripping common extensions
+                    clean_name = Path(icon_name_or_path).stem
+                    try:
+                        pix = self.theme.load_icon(clean_name, sz, Gtk.IconLookupFlags.FORCE_SIZE)
+                    except Exception:
+                        pass
+
+        if not pix:
+            # Fallback icon
+            try:
+                pix = self.theme.load_icon("application-x-executable", sz, Gtk.IconLookupFlags.FORCE_SIZE)
+            except Exception:
+                pix = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, sz, sz)
+                pix.fill(0x313244FF)
+
+        self.cache[cache_key] = pix
+        return pix
+
+
+class DesktopShellWindow(Gtk.Window):
+    """
+    Main desktop shell window displaying Search Bar, Category Filters,
+    App Grid, and Bottom Floating Dock.
+    """
+
+    CATEGORIES = [
+        ("All", ""),
+        ("Development", "Development"),
+        ("Internet", "Network"),
+        ("Office", "Office"),
+        ("Graphics", "Graphics"),
+        ("Media", "AudioVideo"),
+        ("System", "System"),
+        ("Utilities", "Utility"),
+    ]
+
+    def __init__(self):
+        super().__init__(title="amice Shell")
+        self.set_default_size(1280, 800)
+        self.set_position(Gtk.WindowPosition.CENTER)
+
+        self.icon_resolver = IconResolver(size=48)
+        self.dock_resolver = IconResolver(size=44)
+        self.all_apps = get_installed_applications()
+        self.current_category = ""
+        self.app_grid_visible = True
+        self._pending_scroll_dy = 0.0
+        self._scroll_timer_id: Optional[int] = None
+
+        self._setup_css()
+        self._build_ui()
+        self._populate_grid(self.all_apps)
+
+        self.connect("key-press-event", self._on_key_press)
+        self.connect("destroy", Gtk.main_quit)
+
+    def _setup_css(self):
+        settings = Gtk.Settings.get_default()
+        if settings:
+            settings.set_property("gtk-enable-animations", False)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(SHELL_CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(),
+            provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+    def _build_ui(self):
+        self.main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.add(self.main_box)
+
+        # 1. Top Section: Search Bar & Category Pills
+        self.top_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.main_box.pack_start(self.top_box, False, False, 0)
+
+        search_container = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        search_container.get_style_context().add_class("search-container")
+        self.top_box.pack_start(search_container, False, False, 0)
+
+        # Centered Search Entry
+        self.search_entry = Gtk.SearchEntry()
+        self.search_entry.set_placeholder_text("Type to search")
+        self.search_entry.get_style_context().add_class("search-bar")
+        self.search_entry.set_hexpand(True)
+        self.search_entry.set_halign(Gtk.Align.CENTER)
+        self.search_entry.set_size_request(460, 42)
+        self.search_entry.connect("search-changed", self._on_search_changed)
+        self.search_entry.connect("activate", self._on_search_activate)
+        search_container.pack_start(self.search_entry, True, True, 0)
+
+        # Category Pills
+        cat_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cat_box.get_style_context().add_class("category-bar")
+        cat_box.set_halign(Gtk.Align.CENTER)
+        self.top_box.pack_start(cat_box, False, False, 0)
+
+        self.cat_buttons = []
+        for label, cat_val in self.CATEGORIES:
+            btn = Gtk.Button(label=label)
+            btn.get_style_context().add_class("category-pill")
+            if cat_val == "":
+                btn.get_style_context().add_class("active")
+            btn.connect("clicked", self._on_category_clicked, cat_val)
+            cat_box.pack_start(btn, False, False, 0)
+            self.cat_buttons.append((btn, cat_val))
+
+        # 2. Middle Section: Scrollable App Grid (The App List)
+        self.scrolled = Gtk.ScrolledWindow()
+        self.scrolled.get_style_context().add_class("grid-scroll")
+        self.scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scrolled.set_kinetic_scrolling(False)
+        self.scrolled.set_overlay_scrolling(False)
+        self.scrolled.set_shadow_type(Gtk.ShadowType.NONE)
+        self.scrolled.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+        self.scrolled.connect("scroll-event", self._on_scroll_event)
+        self.main_box.pack_start(self.scrolled, True, True, 0)
+
+        self.flowbox = Gtk.FlowBox()
+        self.flowbox.set_hexpand(True)
+        self.flowbox.set_valign(Gtk.Align.START)
+        self.flowbox.set_margin_top(16)
+        self.flowbox.set_margin_bottom(16)
+        self.flowbox.set_margin_start(64)
+        self.flowbox.set_margin_end(64)
+        self.flowbox.set_max_children_per_line(8)
+        self.flowbox.set_min_children_per_line(4)
+        self.flowbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.flowbox.set_homogeneous(True)
+        self.flowbox.set_row_spacing(12)
+        self.flowbox.set_column_spacing(12)
+        self.scrolled.add(self.flowbox)
+
+        v_adj = self.scrolled.get_vadjustment()
+        if v_adj:
+            v_adj.set_step_increment(48)
+            v_adj.set_page_increment(240)
+
+        # 3. Bottom Section: Floating Dock
+        dock_outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        dock_outer.get_style_context().add_class("dock-outer")
+        dock_outer.set_halign(Gtk.Align.CENTER)
+        self.main_box.pack_end(dock_outer, False, False, 0)
+
+        self.dock_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.dock_box.get_style_context().add_class("dock-container")
+        dock_outer.pack_start(self.dock_box, False, False, 0)
+
+        self._build_dock()
+
+    def _build_dock(self):
+        # Clear existing dock buttons
+        for child in self.dock_box.get_children():
+            self.dock_box.remove(child)
+
+        dock_apps = load_dock_config()
+        for app in dock_apps:
+            btn = Gtk.Button()
+            btn.get_style_context().add_class("dock-button")
+            btn.set_tooltip_text(app["name"])
+            pix = self.dock_resolver.resolve(app.get("icon", ""), size=44)
+            img = Gtk.Image.new_from_pixbuf(pix)
+            btn.add(img)
+            # Accessible name for semantic automation
+            accessible = btn.get_accessible()
+            if accessible:
+                accessible.set_name(app["name"])
+            btn.connect("clicked", self._on_app_clicked, app)
+            self.dock_box.pack_start(btn, False, False, 0)
+
+        # Separator before App Grid button
+        sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+        sep.get_style_context().add_class("dock-separator")
+        self.dock_box.pack_start(sep, False, False, 0)
+
+        # 9-dots "Show Applications" button
+        grid_btn = Gtk.Button()
+        grid_btn.get_style_context().add_class("dock-button")
+        grid_btn.set_tooltip_text("Show Applications")
+        grid_pix = self.dock_resolver.resolve("view-app-grid-symbolic", size=44)
+        grid_img = Gtk.Image.new_from_pixbuf(grid_pix)
+        grid_btn.add(grid_img)
+        accessible = grid_btn.get_accessible()
+        if accessible:
+            accessible.set_name("Show Applications")
+        grid_btn.connect("clicked", self._on_toggle_app_grid)
+        self.dock_box.pack_start(grid_btn, False, False, 0)
+
+        self.dock_box.show_all()
+
+    def _populate_grid(self, apps: List[Dict[str, Any]]):
+        # Clear current flowbox children
+        for child in self.flowbox.get_children():
+            self.flowbox.remove(child)
+
+        for app in apps:
+            btn = Gtk.Button()
+            btn.get_style_context().add_class("app-tile")
+            btn.set_tooltip_text(f"{app['name']}\n{app.get('comment', '')}")
+            btn.set_size_request(105, 105)
+
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            vbox.set_halign(Gtk.Align.CENTER)
+            vbox.set_valign(Gtk.Align.CENTER)
+
+            pix = self.icon_resolver.resolve(app.get("icon", ""), size=48)
+            img = Gtk.Image.new_from_pixbuf(pix)
+            vbox.pack_start(img, False, False, 0)
+
+            lbl = Gtk.Label(label=app["name"])
+            lbl.get_style_context().add_class("app-title")
+            lbl.set_ellipsize(3)  # Pango.EllipsizeMode.END
+            lbl.set_max_width_chars(12)
+            lbl.set_line_wrap(False)
+            vbox.pack_start(lbl, False, False, 0)
+
+            btn.add(vbox)
+
+            # Set accessible name for AT-SPI inspection
+            accessible = btn.get_accessible()
+            if accessible:
+                accessible.set_name(app["name"])
+
+            btn.connect("clicked", self._on_app_clicked, app)
+            self.flowbox.add(btn)
+
+        self.flowbox.show_all()
+
+    def _on_search_changed(self, entry: Gtk.SearchEntry):
+        text = entry.get_text().strip()
+        matched = search_applications(query=text, category=self.current_category, limit=60)
+        self._populate_grid(matched)
+
+    def _on_search_activate(self, entry: Gtk.SearchEntry):
+        text = entry.get_text().strip()
+        matched = search_applications(query=text, category=self.current_category, limit=1)
+        if matched:
+            self.launch_app(matched[0])
+
+    def _on_category_clicked(self, button: Gtk.Button, cat_val: str):
+        self.current_category = cat_val
+        for btn, c in self.cat_buttons:
+            if c == cat_val:
+                btn.get_style_context().add_class("active")
+            else:
+                btn.get_style_context().remove_class("active")
+
+        text = self.search_entry.get_text().strip()
+        matched = search_applications(query=text, category=self.current_category, limit=60)
+        self._populate_grid(matched)
+
+    def _on_scroll_event(self, widget, event):
+        """Coalesce high-frequency scroll events into fixed-rate frame updates to prevent flicker."""
+        v_adj = self.scrolled.get_vadjustment()
+        if not v_adj:
+            return False
+
+        step = v_adj.get_step_increment() or 48.0
+        if event.direction == Gdk.ScrollDirection.SMOOTH:
+            ok, _dx, dy = event.get_scroll_deltas()
+            if not ok:
+                return False
+            self._pending_scroll_dy += dy * step
+        elif event.direction == Gdk.ScrollDirection.UP:
+            self._pending_scroll_dy -= step
+        elif event.direction == Gdk.ScrollDirection.DOWN:
+            self._pending_scroll_dy += step
+        else:
+            return False
+
+        if self._scroll_timer_id is None:
+            self._scroll_timer_id = GLib.timeout_add(16, self._flush_scroll)
+        return True
+
+    def _flush_scroll(self) -> bool:
+        self._scroll_timer_id = None
+        dy = self._pending_scroll_dy
+        self._pending_scroll_dy = 0.0
+        if abs(dy) < 0.5:
+            return False
+
+        v_adj = self.scrolled.get_vadjustment()
+        if v_adj:
+            max_val = max(0.0, v_adj.get_upper() - v_adj.get_page_size())
+            new_val = max(v_adj.get_lower(), min(max_val, v_adj.get_value() + dy))
+            v_adj.set_value(new_val)
+        return False
+
+    def _on_toggle_app_grid(self, button: Gtk.Button):
+        self.app_grid_visible = not self.app_grid_visible
+        if self.app_grid_visible:
+            self.top_box.show()
+            self.scrolled.show()
+            self.search_entry.grab_focus()
+        else:
+            self.top_box.hide()
+            self.scrolled.hide()
+
+    def _on_app_clicked(self, button: Gtk.Button, app: Dict[str, Any]):
+        self.launch_app(app)
+
+    def launch_app(self, app: Dict[str, Any]):
+        """Launch application into the amice Wayland display environment."""
+        argv, env, meta = prepare_command(app["args"])
+        cage_env = os.environ.copy()
+        cage_env.update(env)
+        # Ensure Wayland display socket is respected
+        if "WAYLAND_DISPLAY" not in cage_env:
+            cage_env["WAYLAND_DISPLAY"] = os.environ.get("WAYLAND_DISPLAY", "wayland-1")
+        cage_env.pop("DISPLAY", None)
+
+        try:
+            proc = subprocess.Popen(argv, env=cage_env, start_new_session=True)
+            GLib.child_watch_add(GLib.PRIORITY_DEFAULT, proc.pid, lambda *_: None)
+            register_launched_app(argv, meta)
+        except Exception as e:
+            dialog = Gtk.MessageDialog(
+                transient_for=self,
+                flags=0,
+                message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.OK,
+                text=f"Failed to launch {app['name']}",
+            )
+            dialog.format_secondary_text(str(e))
+            dialog.run()
+            dialog.destroy()
+
+    def _on_key_press(self, widget, event):
+        # Escape key toggles App Grid or clears search
+        if event.keyval == Gdk.KEY_Escape:
+            if self.search_entry.get_text():
+                self.search_entry.set_text("")
+                self._populate_grid(self.all_apps)
+            else:
+                self._on_toggle_app_grid(None)
+            return True
+        return False
+
+
+def run_shell():
+    """Launch the amice Desktop Shell."""
+    win = DesktopShellWindow()
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    run_shell()

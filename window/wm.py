@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+RUST_AMICE_BIN = PROJECT_ROOT / "bin" / "amice"
 TOPLEVEL_BIN = PROJECT_ROOT / "bin" / "amice-toplevel"
 
 # Server-side titlebar height configured in generated labwc themerc-override
@@ -58,15 +59,18 @@ def run_toplevel_ctl(
     selector: str = "",
     wayland_socket: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Execute bin/amice-toplevel and return parsed JSON snapshot."""
-    if not TOPLEVEL_BIN.exists():
-        return {"ok": False, "supported": False, "error": "bin/amice-toplevel binary not built"}
+    """Execute native bin/amice toplevel (or fallback bin/amice-toplevel) and return JSON snapshot."""
+    if RUST_AMICE_BIN.exists():
+        cmd = [str(RUST_AMICE_BIN), "toplevel", action]
+    elif TOPLEVEL_BIN.exists():
+        cmd = [str(TOPLEVEL_BIN), action]
+    else:
+        return {"ok": False, "supported": False, "error": "bin/amice or bin/amice-toplevel binary not built"}
 
     sock, env, _ = _toplevel_env(wayland_socket)
     if not sock:
         return {"ok": False, "supported": False, "error": "Display is not running"}
 
-    cmd = [str(TOPLEVEL_BIN), action]
     if selector:
         cmd.append(selector)
 

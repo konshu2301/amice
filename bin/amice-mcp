@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# amice v0.2.0 stdio MCP entrypoint.
-# Uses Python -I (isolated mode) so this repo's local mcp/ package never
-# shadows the installed official `mcp` / `fastmcp` PyPI package.
+# amice v0.3.0 stdio MCP entrypoint (native Rust binary, auto-builds if missing).
 
 set -euo pipefail
 
@@ -13,34 +11,11 @@ if [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
 fi
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 
-pick_python() {
-    local candidates=()
-    [ -n "${AMICE_PYTHON:-}" ] && candidates+=("$AMICE_PYTHON")
-    candidates+=(
-        "$AMICE_ROOT/.venv/bin/python"
-        "$HOME/mcp/venv-amice/bin/python"
-        "$(command -v python3 || true)"
-    )
-    for py in "${candidates[@]}"; do
-        [ -x "$py" ] || continue
-        if "$py" -I -c "import fastmcp" >/dev/null 2>&1 || "$py" -I -c "import mcp.server" >/dev/null 2>&1; then
-            printf '%s\n' "$py"
-            return 0
-        fi
-    done
-    return 1
-}
-
-PY_BIN="$(pick_python || true)"
-if [ -z "$PY_BIN" ]; then
-    echo "amice-mcp: no Python interpreter with 'mcp' or 'fastmcp' installed" >&2
-    exit 1
+BIN="$AMICE_ROOT/bin/amice"
+if [ ! -x "$BIN" ]; then
+    cargo build --release --manifest-path "$AMICE_ROOT/native/Cargo.toml" >&2
+    cp "$AMICE_ROOT/native/target/release/amice" "$BIN"
+    chmod 755 "$BIN"
 fi
 
-cd "$AMICE_ROOT"
-exec "$PY_BIN" -I -c '
-import os, runpy, sys
-root = os.environ["AMICE_ROOT"]
-sys.path.append(root)
-runpy.run_path(os.path.join(root, "mcp", "server.py"), run_name="__main__")
-' "$@"
+exec "$BIN" mcp "$@"

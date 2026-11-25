@@ -53,6 +53,8 @@ def resolve_wallpaper_path() -> Optional[Path]:
 SHELL_CSS = b"""
 * {
     transition: none;
+    font-family: "SF Pro", "SF Pro Text", "SF Pro Display", sans-serif;
+    font-weight: 400;
 }
 
 window {
@@ -161,7 +163,8 @@ button.category-pill:checked label, button.category-pill.active label {
 button.app-tile {
     background-color: rgba(15, 23, 42, 0.54);
     background-image: none;
-    border: 1px solid rgba(147, 197, 253, 0.14);
+    border: none;
+    outline: none;
     border-radius: 14px;
     padding: 12px 8px;
     margin: 4px;
@@ -171,11 +174,16 @@ button.app-tile {
 
 button.app-tile:hover {
     background-color: rgba(30, 58, 138, 0.58);
-    border: 1px solid rgba(125, 211, 252, 0.42);
+    border: none;
 }
 
 button.app-tile:active {
     background-color: rgba(37, 99, 235, 0.55);
+}
+
+button.app-tile:focus {
+    border: none;
+    outline: none;
 }
 
 .app-title {

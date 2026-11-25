@@ -1,4 +1,4 @@
-# amice v0.3.3
+# amice v0.3.4
 
 **A Universal, Sandbox-Preserving Agent-Desktop Runtime Environment — Native Rust Control Plane + GTK3 Layer-Shell Desktop.**
 
@@ -64,7 +64,7 @@ Unlike traditional browser-only automation or fragile vision-based screenshot lo
 
 ```
 amice/
-├── VERSION                     # Single source of truth for semantic version (0.3.3)
+├── VERSION                     # Single source of truth for semantic version (0.3.4)
 ├── CHANGELOG.md                # Release notes following Keep a Changelog + SemVer
 ├── README.md                   # Complete architectural guide & documentation
 ├── native/                     # Primary Rust control plane & rmcp MCP server

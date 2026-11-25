@@ -1,0 +1,29 @@
+[package]
+name = "amice"
+version = "0.3.0"
+edition = "2024"
+description = "Native Rust MCP server, Wayland compositor/input/screencopy engine, and inspector for amice"
+
+[[bin]]
+name = "amice"
+path = "src/main.rs"
+
+[dependencies]
+atspi = { version = "0.30", features = ["tokio", "zbus"] }
+base64 = "0.22"
+futures-util = "0.3"
+goblin = { version = "0.10", default-features = false, features = ["elf32", "elf64", "endian_fd"] }
+memmap2 = "0.9"
+nix = { version = "0.31", features = ["signal", "process", "fs", "user", "poll"] }
+png = "0.18"
+rmcp = { version = "3.11", features = ["server", "macros", "schemars", "transport-io"] }
+schemars = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.30"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+zbus = { version = "5.5", default-features = false, features = ["tokio"] }

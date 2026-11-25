@@ -207,22 +207,14 @@ button.app-tile:focus {
     box-shadow: none;
 }
 
-.win-strip-container {
-    background-color: rgba(13, 21, 40, 0.66);
-    background-image: none;
-    border-radius: 18px;
-    border: 1px solid rgba(147, 197, 253, 0.22);
-    padding: 4px 10px;
-    box-shadow: none;
-}
-
 button.dock-button {
     background-color: transparent;
     background-image: none;
-    border: none;
-    border-radius: 18px;
+    border: 1px solid transparent;
+    border-radius: 16px;
     padding: 6px;
     margin: 0 3px;
+    min-width: 0;
     box-shadow: none;
 }
 
@@ -234,69 +226,141 @@ button.dock-button:active {
     background-color: rgba(96, 165, 250, 0.36);
 }
 
+button.dock-button.win-dock {
+    background-color: rgba(15, 23, 42, 0.42);
+    border-color: rgba(147, 197, 253, 0.16);
+    padding: 5px 6px 4px 6px;
+}
+
+button.dock-button.win-dock.active {
+    border-color: #38bdf8;
+    background-color: rgba(29, 78, 216, 0.52);
+}
+
+button.dock-button.win-dock.minimized {
+    background-color: rgba(10, 16, 32, 0.48);
+    border-style: dashed;
+    border-color: rgba(148, 163, 184, 0.42);
+}
+
+button.dock-button.win-dock.minimized image {
+    opacity: 0.48;
+}
+
+.dock-dot {
+    min-width: 8px;
+    min-height: 3px;
+    border-radius: 2px;
+    background-color: #93c5fd;
+    margin-top: 2px;
+}
+
+.dock-dot.active {
+    min-width: 16px;
+    background-color: #38bdf8;
+}
+
+.dock-dot.minimized {
+    min-width: 5px;
+    background-color: #64748b;
+}
+
 .dock-separator {
     background-color: rgba(147, 197, 253, 0.25);
     min-width: 1px;
     margin: 6px 6px;
 }
-
-button.win-pill {
-    background-color: rgba(15, 23, 42, 0.64);
-    background-image: none;
-    color: #e2e8f0;
-    border: 1px solid rgba(147, 197, 253, 0.20);
-    border-radius: 14px;
-    padding: 4px 10px;
-    margin: 2px 2px;
-    font-size: 11px;
-    box-shadow: none;
-    text-shadow: none;
-}
-
-button.win-pill:hover {
-    background-color: rgba(30, 58, 138, 0.64);
-}
-
-button.win-pill.active {
-    border-color: #38bdf8;
-    background-color: rgba(29, 78, 216, 0.56);
-    color: #ffffff;
-    font-weight: bold;
-}
-
-button.win-pill.minimized {
-    background-color: rgba(10, 16, 32, 0.58);
-    border-style: dashed;
-    color: #94a3b8;
-}
 """
 
 
 def load_dock_config() -> List[Dict[str, Any]]:
-    """Load pinned dock items from storage/dock.json or dynamically populate defaults."""
+    """Load explicit pinned dock items from storage/dock.json (empty by default)."""
     STORAGE_DIR.mkdir(parents=True, exist_ok=True)
     if DOCK_CONFIG_FILE.exists():
         try:
-            return json.loads(DOCK_CONFIG_FILE.read_text(encoding="utf-8"))
+            data = json.loads(DOCK_CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return data
         except Exception:
             pass
+    return []
 
-    # Discover functional roles dynamically on the machine
-    default_roles = ["browser", "terminal", "code", "files", "calculator", "settings"]
-    dock_items = []
-    seen = set()
-    for role in default_roles:
-        matches = search_applications(role, limit=1)
-        if matches and matches[0]["id"] not in seen:
-            dock_items.append(matches[0])
-            seen.add(matches[0]["id"])
 
-    try:
-        DOCK_CONFIG_FILE.write_text(json.dumps(dock_items, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+def _norm_app_key(value: Optional[str]) -> str:
+    """Normalise an app id / class / name for matching (case, spaces and .desktop ignored)."""
+    v = (value or "").strip().lower()
+    if v.endswith(".desktop"):
+        v = v[: -len(".desktop")]
+    return v.replace(" ", "")
 
-    return dock_items
+
+def _strip_runtime_suffixes(key: str) -> str:
+    """Strip common Wayland daemon/wrapper suffixes such as -server or .bin."""
+    for suffix in ("-server", "-daemon", "-url-handler", "-wrapper", "-bin", ".bin", ".sh", ".py"):
+        if key.endswith(suffix) and len(key) > len(suffix):
+            return key[: -len(suffix)]
+    return key
+
+
+def build_app_index(apps: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Map every identifier an installed app can be known by to its app record."""
+    index: Dict[str, Dict[str, Any]] = {}
+
+    def add(key: Optional[str], app: Dict[str, Any]) -> None:
+        k = _norm_app_key(key)
+        if not k:
+            return
+        for variant in (k, _strip_runtime_suffixes(k), k.replace("_", "-"), k.replace("-", "")):
+            if variant and variant not in index:
+                index[variant] = app
+
+    for app in apps:
+        add(app.get("id"), app)
+        add(app.get("wm_class"), app)
+        if app.get("desktop_file"):
+            add(Path(app["desktop_file"]).stem, app)
+        if app.get("command"):
+            add(Path(app["command"]).name, app)
+    for app in apps:  # display names last: lowest priority
+        add(app.get("name"), app)
+    return index
+
+
+def icon_name_for_window(win: Dict[str, Any], index: Dict[str, Dict[str, Any]], has_icon) -> str:
+    """Best icon name/path for a compositor window, or "" when nothing matches."""
+    app_id = win.get("app_id") or ""
+    app_field = win.get("app") or ""
+    cands: List[str] = []
+
+    def push(val: Optional[str]) -> None:
+        if val and val not in cands:
+            cands.append(val)
+
+    push(app_id)
+    push(app_field)
+    for src in (app_id, app_field):
+        parts = src.split("_")
+        if len(parts) == 2 and parts[0] == parts[1]:  # snap ids such as code_code / firefox_firefox
+            push(parts[0])
+        if "." in src:  # reverse-DNS ids such as org.gnome.Terminal
+            push(src.rsplit(".", 1)[-1])
+        stripped = _strip_runtime_suffixes(_norm_app_key(src))
+        push(stripped)
+    push(win.get("title"))
+
+    for cand in cands:
+        nk = _norm_app_key(cand)
+        for lookup in (nk, _strip_runtime_suffixes(nk), nk.replace("_", "-"), nk.replace("-", "")):
+            app = index.get(lookup)
+            if app and app.get("icon"):
+                return app["icon"]
+
+    for cand in cands:
+        stripped = _strip_runtime_suffixes(cand.strip())
+        for name in (cand, cand.lower(), stripped, stripped.lower()):
+            if name and has_icon(name):
+                return name
+    return ""
 
 
 class IconResolver:
@@ -470,7 +534,10 @@ class DesktopShellWindow(Gtk.Window):
 
         self.icon_resolver = IconResolver(size=48)
         self.dock_resolver = IconResolver(size=44)
+        self._app_index: Optional[Dict[str, Dict[str, Any]]] = None
+        self._app_index_ts = 0.0
         self.all_apps = get_installed_applications()
+        self._pinned_apps: List[Dict[str, Any]] = []
         self.current_category = ""
         self.app_grid_visible = True
         self._pending_scroll_dy = 0.0
@@ -581,17 +648,11 @@ class DesktopShellWindow(Gtk.Window):
             v_adj.set_step_increment(48)
             v_adj.set_page_increment(240)
 
-        # 3. Bottom Section: Live Running Windows Strip + Stationary Floating Dock
+        # 3. Bottom Section: Unified Floating Dock (Docked/Running/Minimized Window Icons + Apps Grid)
         dock_outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         dock_outer.get_style_context().add_class("dock-outer")
         dock_outer.set_halign(Gtk.Align.CENTER)
         self.main_box.pack_end(dock_outer, False, False, 0)
-
-        self.windows_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.windows_strip.get_style_context().add_class("win-strip-container")
-        self.windows_strip.set_halign(Gtk.Align.CENTER)
-        self.windows_strip.set_no_show_all(True)
-        dock_outer.pack_start(self.windows_strip, False, False, 0)
 
         self.dock_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.dock_box.get_style_context().add_class("dock-container")
@@ -611,38 +672,101 @@ class DesktopShellWindow(Gtk.Window):
         return True
 
     def _build_dock(self):
-        # Clear existing dock buttons
+        self._dock_mtime = DOCK_CONFIG_FILE.stat().st_mtime if DOCK_CONFIG_FILE.exists() else None
+        self._pinned_apps = load_dock_config()
+        self._window_snapshot = None
+        self._sync_windows()
+
+    def _dock_indicator(self, activated: bool, minimized: bool) -> Gtk.DrawingArea:
+        """Crisp rounded status pill rendered under each docked/open app icon."""
+        pill = Gtk.DrawingArea()
+        pill.set_size_request(18, 4)
+        pill.set_halign(Gtk.Align.CENTER)
+
+        def on_draw(_w, cr):
+            if activated:
+                pw, rgba = 16.0, (0.220, 0.741, 0.973, 1.0)  # #38bdf8 cyan
+            elif minimized:
+                pw, rgba = 6.0, (0.580, 0.639, 0.722, 0.85)  # #94a3b8 muted slate
+            else:
+                pw, rgba = 10.0, (0.576, 0.773, 0.992, 0.95)  # #93c5fd soft blue
+            x = (18.0 - pw) / 2.0
+            r = 1.5
+            cr.new_sub_path()
+            cr.arc(x + pw - r, 2.0, r, -1.5708, 1.5708)
+            cr.arc(x + r, 2.0, r, 1.5708, 4.7124)
+            cr.close_path()
+            cr.set_source_rgba(*rgba)
+            cr.fill()
+            return False
+
+        pill.connect("draw", on_draw)
+        return pill
+
+    def _rebuild_dock_contents(self, wins: List[Dict[str, Any]]) -> None:
         for child in self.dock_box.get_children():
             self.dock_box.remove(child)
 
-        self._dock_mtime = DOCK_CONFIG_FILE.stat().st_mtime if DOCK_CONFIG_FILE.exists() else None
-        dock_apps = load_dock_config()
-        for app in dock_apps:
+        has_items = False
+
+        for app in self._pinned_apps:
             btn = Gtk.Button()
             btn.get_style_context().add_class("dock-button")
             btn.set_tooltip_text(app["name"])
             pix = self.dock_resolver.resolve(app.get("icon", ""), size=44)
-            img = Gtk.Image.new_from_pixbuf(pix)
-            btn.add(img)
-            # Accessible name for semantic automation
+            btn.add(Gtk.Image.new_from_pixbuf(pix))
             accessible = btn.get_accessible()
             if accessible:
                 accessible.set_name(app["name"])
             btn.connect("clicked", lambda _b, a: self.launch_app(a), app)
             self.dock_box.pack_start(btn, False, False, 0)
+            has_items = True
 
-        # Separator before App Grid button
-        sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
-        sep.get_style_context().add_class("dock-separator")
-        self.dock_box.pack_start(sep, False, False, 0)
+        for w in wins:
+            raw_title = w.get("title") or w.get("app") or "Window"
+            is_min = bool(w.get("minimized"))
+            is_act = bool(w.get("activated")) and not is_min
 
-        # 9-dots "Show Applications" button
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            vbox.set_halign(Gtk.Align.CENTER)
+            vbox.set_valign(Gtk.Align.CENTER)
+            vbox.pack_start(Gtk.Image.new_from_pixbuf(self._window_icon(w)), False, False, 0)
+            vbox.pack_start(self._dock_indicator(is_act, is_min), False, False, 0)
+
+            btn = Gtk.Button()
+            btn.add(vbox)
+            ctx = btn.get_style_context()
+            ctx.add_class("dock-button")
+            ctx.add_class("win-dock")
+            if is_act:
+                ctx.add_class("active")
+            elif is_min:
+                ctx.add_class("minimized")
+
+            state_tags = [
+                name for name in ("minimized", "maximized", "activated") if w.get(name)
+            ] or ["floating"]
+            action_hint = "minimize" if is_act else "focus"
+            btn.set_tooltip_text(f"{raw_title} ({', '.join(state_tags)}) — click to {action_hint}")
+            acc = btn.get_accessible()
+            if acc:
+                acc.set_name(f"Window: {raw_title} ({', '.join(state_tags)})")
+
+            btn.connect("clicked", self._on_window_pill_clicked, w)
+            self.dock_box.pack_start(btn, False, False, 0)
+            has_items = True
+
+        if has_items:
+            sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
+            sep.get_style_context().add_class("dock-separator")
+            self.dock_box.pack_start(sep, False, False, 0)
+
+        # 9-dots "Show Applications" toggle button
         grid_btn = Gtk.Button()
         grid_btn.get_style_context().add_class("dock-button")
         grid_btn.set_tooltip_text("Show Applications")
         grid_pix = self.dock_resolver.resolve("view-app-grid-symbolic", size=44)
-        grid_img = Gtk.Image.new_from_pixbuf(grid_pix)
-        grid_btn.add(grid_img)
+        grid_btn.add(Gtk.Image.new_from_pixbuf(grid_pix))
         accessible = grid_btn.get_accessible()
         if accessible:
             accessible.set_name("Show Applications")
@@ -650,62 +774,49 @@ class DesktopShellWindow(Gtk.Window):
         self.dock_box.pack_start(grid_btn, False, False, 0)
 
         self.dock_box.show_all()
-        self._sync_windows()
 
     def _sync_windows(self) -> bool:
-        """Synchronize running and minimized window pills from compositor toplevel state."""
+        """Synchronize running and minimized window icons directly in the dock."""
         try:
             snap = wm_list_windows(include_atspi=False)
             wins = snap.get("windows") or [] if snap.get("multiwindow_supported") else []
-            key = tuple(
-                (w.get("id"), w.get("title"), bool(w.get("minimized")), bool(w.get("maximized")), bool(w.get("activated")))
-                for w in wins
+            key = (
+                tuple(a.get("id") for a in self._pinned_apps),
+                tuple(
+                    (
+                        w.get("id"),
+                        w.get("app_id"),
+                        w.get("app"),
+                        w.get("title"),
+                        bool(w.get("minimized")),
+                        bool(w.get("maximized")),
+                        bool(w.get("activated")),
+                    )
+                    for w in wins
+                ),
             )
             if key == self._window_snapshot:
                 return True
             self._window_snapshot = key
-
-            for child in self.windows_strip.get_children():
-                self.windows_strip.remove(child)
-
-            if not wins:
-                self.windows_strip.hide()
-                return True
-
-            for w in wins:
-                raw_title = w.get("title") or w.get("app") or "Window"
-                short_title = (raw_title[:16] + "…") if len(raw_title) > 17 else raw_title
-                badges = []
-                if w.get("minimized"):
-                    badges.append("—")
-                elif w.get("maximized"):
-                    badges.append("□")
-                label_text = f"{short_title} [{' '.join(badges)}]" if badges else short_title
-
-                btn = Gtk.Button(label=label_text)
-                ctx = btn.get_style_context()
-                ctx.add_class("win-pill")
-                if w.get("activated"):
-                    ctx.add_class("active")
-                if w.get("minimized"):
-                    ctx.add_class("minimized")
-
-                state_tags = [
-                    name for name in ("minimized", "maximized", "activated") if w.get(name)
-                ] or ["floating"]
-                btn.set_tooltip_text(f"{raw_title} ({', '.join(state_tags)}) — click to toggle")
-                acc = btn.get_accessible()
-                if acc:
-                    acc.set_name(f"Window: {raw_title} ({', '.join(state_tags)})")
-
-                btn.connect("clicked", self._on_window_pill_clicked, w)
-                self.windows_strip.pack_start(btn, False, False, 0)
-                btn.show()
-
-            self.windows_strip.show()
+            self._rebuild_dock_contents(wins)
         except Exception:
             pass
         return True
+
+    def _window_icon(self, win: Dict[str, Any]) -> GdkPixbuf.Pixbuf:
+        """Icon for a running window, matched through its app_id to the installed app."""
+        import time
+
+        now = time.monotonic()
+        if self._app_index is None or (now - self._app_index_ts > 30 and not self._app_index):
+            try:
+                apps = self.all_apps or get_installed_applications()
+                self._app_index = build_app_index(apps)
+            except Exception:
+                self._app_index = {}
+            self._app_index_ts = now
+        name = icon_name_for_window(win, self._app_index, self.dock_resolver.theme.has_icon)
+        return self.dock_resolver.resolve(name, size=44)
 
     def _on_window_pill_clicked(self, button: Gtk.Button, win: Dict[str, Any]):
         """Focus/unminimize a window, or minimize it if already active."""

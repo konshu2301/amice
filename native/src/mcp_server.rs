@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -249,23 +248,7 @@ fn load_dock_config() -> Vec<DesktopEntry> {
             }
         }
     }
-    let roles = ["browser", "terminal", "code", "files", "calculator", "settings"];
-    let mut items = Vec::new();
-    let mut seen = HashSet::new();
-    for role in roles {
-        if let Some(first) = search_applications(role, "", 1, false).into_iter().next() {
-            if seen.insert(first.id.clone()) {
-                items.push(first);
-            }
-        }
-    }
-    if let Some(par) = cfg.parent() {
-        let _ = fs::create_dir_all(par);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(&items) {
-        let _ = fs::write(&cfg, text);
-    }
-    items
+    Vec::new()
 }
 
 #[derive(Clone)]
@@ -461,10 +444,18 @@ impl AmiceServer {
         let cfg_path = dock_config_file();
 
         let val = if args.action == "list" && args.launch.is_empty() && args.add.is_empty() && args.remove.is_empty() {
+            let win_snap = list_windows_async(None, false).await;
+            let running_windows = win_snap
+                .get("windows")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             json!({
                 "ok": true,
                 "count": items.len(),
                 "dock": items,
+                "running_windows": running_windows,
+                "running_count": running_windows.len(),
                 "has_app_grid_button": true,
             })
         } else if args.action == "launch" || !args.launch.is_empty() {

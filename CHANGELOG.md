@@ -3,7 +3,7 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.3] - 2026-11-25
 
 ### Added
 - Keystroke HUD feed (`native/src/hud.rs`): a best-effort, append-only JSON-lines log of keystrokes (`text` and `keys` events) in a private tmpfs file, `$XDG_RUNTIME_DIR/amice/hud.jsonl` (override with `AMICE_HUD_FILE`). The directory and file are created `0700` / `0600` so typed text is never written into the project tree; the log restarts past 128 KB and each typed action is capped at 2000 characters. Key names map to key-cap labels (`Ctrl`, `Shift`, `↵`, `⌫`, `PgDn`, ...). Set `AMICE_KEY_HUD=off` to stop writing it. The feed is not connected to the keyboard engine yet.

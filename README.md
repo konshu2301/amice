@@ -1,14 +1,14 @@
-# amice v0.2.0
+# amice v0.3.0
 
-**A Universal, Sandbox-Preserving Agent-Desktop Runtime Environment with Semantic Control Mapping, Multi-Window Management, Dynamic Framework Discovery, and Isolated Wayland Compositing.**
+**A Universal, Sandbox-Preserving Agent-Desktop Runtime Environment — Native Rust Control Plane + GTK3 Layer-Shell Desktop.**
 
 ---
 
 ## Overview
 
-`amice` provides autonomous AI coding assistants, computer-use agents, and automation frameworks with a clean, dedicated desktop operating environment. 
+`amice` provides autonomous AI coding assistants, computer-use agents, and automation frameworks with a clean, dedicated desktop operating environment.
 
-Unlike traditional browser-only automation or fragile vision-based screenshot loops, `amice` combines an **isolated nested Wayland stacking compositor (`labwc`, with `cage` fallback)**, **foreign-toplevel multi-window management (`amice-toplevel`)**, a **private D-Bus session and agent keyring**, a **unified window-aware UI inspector (CDP + AT-SPI2)**, an **interactive desktop shell (Dock + Window Switcher + App List + Search Bar)**, and **coordinate-free semantic input drivers**.
+Unlike traditional browser-only automation or fragile vision-based screenshot loops, `amice` pairs a **native Rust control plane (`native/`, compiled binary `bin/amice`)** with a **GTK3 Layer-Shell interactive desktop (`window/shell.py`)**: an **isolated nested Wayland stacking compositor (`labwc`, with `cage` fallback)**, **direct Wayland multi-window/input/screencopy protocols (`wayland-client`)**, a **private D-Bus session, Keyring, and built-in Rust notification daemon (`zbus`)**, a **unified window-aware UI & color inspector (CDP WebSockets + pure-Rust AT-SPI2 + in-memory RGB pixel sampling)**, and a **9 ms stdio `rmcp` MCP server**.
 
 ---
 
@@ -64,10 +64,13 @@ Unlike traditional browser-only automation or fragile vision-based screenshot lo
 
 ```
 amice/
-├── VERSION                     # Single source of truth for semantic version (0.2.0)
+├── VERSION                     # Single source of truth for semantic version (0.3.0)
 ├── CHANGELOG.md                # Release notes following Keep a Changelog + SemVer
 ├── README.md                   # Complete architectural guide & documentation
-├── bin/                        # Native Wayland & MCP utilities (wlrctl, amice-toplevel, amice-mcp)
+├── native/                     # Primary Rust control plane & rmcp MCP server
+│   ├── Cargo.toml              # Rust dependencies (rmcp, wayland-client, atspi, zbus, goblin)
+│   └── src/                    # Native WM, virtual input, screencopy/colors, CDP, AT-SPI2, launcher
+├── bin/                        # Compiled native binary (bin/amice), MCP wrapper (amice-mcp), helpers
 ├── window/                     # Session management, WM & desktop execution
 │   ├── display.py              # Wayland compositor lifecycle (labwc/cage), D-Bus activation & keyring
 │   ├── wm.py                   # Foreign-toplevel window manager & window-state/bbox sensor

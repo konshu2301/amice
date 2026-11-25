@@ -3,6 +3,20 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-11-25
+
+### Added
+- Native Rust control plane (`native/`, compiled binary `bin/amice`) replacing the Python/C hot paths while retaining the GTK3 Layer-Shell desktop shell (`window/shell.py`):
+  - Official `rmcp` MCP stdio server exposing all 21 tools with ~`9 ms` cold start and zero Python venv dependencies (`native/src/mcp_server.rs`).
+  - Direct Wayland protocol engine over `wayland-client` (`zwlr_foreign_toplevel_manager_v1`, `zwlr_virtual_pointer_manager_v1`, `zwp_virtual_keyboard_manager_v1`, `zwlr_screencopy_manager_v1`) replacing external `wlrctl`, `wtype`, `grim`, and `amice-toplevel` subprocesses (`native/src/wayland.rs`).
+  - Zero-copy in-memory RGB color & layout engine over `zwlr_screencopy` SHM frames paired with pure-Rust async `atspi` (`zbus`) accessibility inspection and pooled `tokio-tungstenite` CDP RPC (`native/src/atspi_client.rs`, `native/src/cdp.rs`, `native/src/inspector.rs`).
+  - Native ELF (`goblin`) framework detector & XDG launcher (`native/src/launcher.rs`), compositor/keyring supervisor + built-in `zbus` `org.freedesktop.Notifications` daemon (`native/src/display.rs`), and CLI subcommands (`mcp`, `notify`, `toplevel`, `install`, `status`, `start`, `stop`, `windows`, `search`, `elements`, `screenshot`, `version`).
+
+### Fixed
+- Propagated UTF-8 `LANG`/`LC_CTYPE` defaults (`resolve_utf8_lang()` falling back to `C.UTF-8`) into private `dbus-daemon` activation and launched app environments so `gnome-terminal` (`org.gnome.Terminal`) activates under sanitized MCP stdio hosts.
+- Defaulted Chromium/Electron launches to `--password-store=basic` (unless overridden) so headless runs do not hang behind `gcr-prompter` keyring unlock dialogs.
+- Enforced real `nix::poll::poll` deadlines with retry in `capture_screen_rgb` and bounded AT-SPI2 CDP fallback depth/node counts in `walk_node`.
+
 ## [0.2.0] - 2026-11-25
 
 ### Added

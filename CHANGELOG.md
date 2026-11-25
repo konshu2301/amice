@@ -73,3 +73,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Added
 - Initial nested Wayland runtime with `cage`, private D-Bus & GNOME Keyring, unified `CdpInspector` + `AtspiInspector`, desktop shell Dock/App List/Search Bar, virtual input drivers (`wlrctl`/`wtype`), and FastMCP server tools.
+
+## [0.0.1] - 2026-11-24
+
+### Added
+- Initial prototype: project structure and roadmap, with the core `window` module (`window/launcher.py`, `window/display.py`) for sandbox-safe app launching and nested Wayland display management; `window/display.py` also works as a CLI.
+- Launch support for Antigravity IDE and Claude Desktop (native Wayland flags), with automatic suid sandbox detection.
+- Persistent in-project storage (profiles, sessions) and an isolated agent keyring, backed by a persistent private D-Bus daemon so GNOME Keyring resolves for launched apps.
+- Headless `AgentNotifier` notification daemon, preventing the `xfce4-notifyd` `wlr-layer-shell` crash.
+- Declarative `AppSpec` launcher registry, then fully dynamic runtime and framework detection with no hardcoded apps (optional `apps.json` overrides) and XDG desktop-entry resolution for human app names.
+- AT-SPI and CDP inspectors behind a unified inspector, a Wayland semantic input driver and a FastMCP server. AT-SPI is the default, with graceful fallback; dynamic CDP is enabled only for Chromium browsers.
+- CDP element discovery: accessible-name computation, hyperlink context fallback, wrapper filtering and control-priority ranking, full content blocks, paragraph snippets and static-text resolution; `in_viewport_only` option on `display_elements`.
+- Private AT-SPI bus launcher so Qt accessibility trees translate fully; GTK4 Wayland window-relative extents and `Atspi.Text` support.
+- Snap and Flatpak support: native snap execution without sandbox exclusions, stale Wayland socket cleanup, Firefox profile/instance isolation with the snap AT-SPI bridge, and a drawio profile.
+- Universal desktop search pipeline tool (`display_search`).
+
+### Fixed
+- Element lookups route through the unified inspector instead of a hardcoded AT-SPI path.

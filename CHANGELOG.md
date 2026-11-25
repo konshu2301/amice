@@ -3,6 +3,15 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.6] - 2026-11-25
+
+### Changed
+- Unified the bottom Dock (`window/shell.py`): removed the separate text-pill window strip and the 6 auto-seeded default dock apps, replacing them with real `44×44` application icons directly inside the Dock for all active and minimized (`idle`) windows alongside Cairo status pills (active cyan, floating blue, dimmed/dashed minimized), custom pins if explicitly configured, and the 9-dots **Show Applications** button.
+- Updated `load_dock_config` and `display_dock` (`native/src/mcp_server.rs`) so `storage/dock.json` stays empty unless explicitly pinned and `display_dock(action="list")` reports live `running_windows` / `running_count`.
+
+### Fixed
+- Hardened window-to-icon resolution (`build_app_index`, `icon_name_for_window`) across snap IDs (`firefox_firefox`, `code_code`), reverse-DNS IDs (`org.gnome.Nautilus`), and daemon suffixes (`gnome-terminal-server`).
+
 ## [0.3.5] - 2026-11-25
 
 ### Added

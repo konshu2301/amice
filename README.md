@@ -1,4 +1,4 @@
-# amice v0.3.5
+# amice v0.3.6
 
 **A Universal, Sandbox-Preserving Agent-Desktop Runtime Environment — Native Rust Control Plane + GTK3 Layer-Shell Desktop.**
 
@@ -42,10 +42,9 @@ Unlike traditional browser-only automation or fragile vision-based screenshot lo
   - **Top Search Bar**: Instant real-time filtering across all installed applications.
   - **Category Pills**: Quick category filtering (`All`, `Development`, `Internet`, `Office`, `Graphics`, `Media`, `System`, `Utilities`).
   - **App Grid (App List)**: Responsive multi-column grid of application tiles with real system icons.
-  - **Live Running-Windows Strip**: Dedicated pill bar above the stationary Dock displaying active, maximized (`[□]`), and minimized (`[—]`) windows for one-click focus/restore/minimize toggling.
-  - **Stationary Bottom Dock**: Centered pinned favorite launchers paired with the 9-dots "Show Applications" toggle.
+  - **Unified Bottom Dock**: Centered dock displaying real application icons for active and minimized windows (with active/floating/minimized status pills), optional explicit pins, and the 9-dots "Show Applications" toggle.
 - **Compositor Multi-Window Sensing & Control (`window/wm.py`, `bin/amice-toplevel`)**: Direct `zwlr_foreign_toplevel_manager_v1` integration supporting `minimize`, `unminimize`, `maximize`, `unmaximize`, `restore`, `fullscreen`, `focus`, `close`, and `minimize_all`, while sensing `minimized`, `maximized`, `activated`, `visible`, `occluded`, and centered floating screen bounding boxes.
-- **100% AT-SPI2 Semantic Accessibility**: All shell buttons, dock icons, running-window pills, app tiles, and search entries export full accessibility nodes, allowing agents to click icons or type in search semantically via `display_insta_click()`.
+- **100% AT-SPI2 Semantic Accessibility**: All shell buttons, docked window icons, app tiles, and search entries export full accessibility nodes, allowing agents to click icons or type in search semantically via `display_insta_click()`.
 
 ### 5. Multi-Engine Unified Inspector & Semantic Input
 - **Window-Aware Unified Routing (`inspector/unified.py`)**: Automatically targets the active foreground window (falling back to the desktop shell when all app windows are minimized), shifts centered floating window coordinates into global screen space, blocks/warns on minimized targets instead of issuing stale blind clicks, and merges button/layout color extraction (`theme`, `background`, `surface`, `accent`, `foreground`, `border`) directly alongside text and coordinate discovery:
@@ -64,7 +63,7 @@ Unlike traditional browser-only automation or fragile vision-based screenshot lo
 
 ```
 amice/
-├── VERSION                     # Single source of truth for semantic version (0.3.5)
+├── VERSION                     # Single source of truth for semantic version (0.3.6)
 ├── CHANGELOG.md                # Release notes following Keep a Changelog + SemVer
 ├── README.md                   # Complete architectural guide & documentation
 ├── native/                     # Primary Rust control plane & rmcp MCP server

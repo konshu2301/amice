@@ -3,7 +3,7 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.1] - 2026-11-25
 
 ### Added
 - amice pointer: the display's cursor is now the amice pointer (`window/assets/amice_pointer.svg`). `window/cursor_theme.py` renders it into an Xcursor theme under `storage/cursors/amice`, and `XCURSOR_THEME` / `XCURSOR_PATH` / `XCURSOR_SIZE` are passed to labwc and every launched app. Set `AMICE_CURSOR=off` to use the default cursor.

@@ -1183,6 +1183,7 @@ pub fn prepare_command(
         ("WAYLAND_DISPLAY".to_string(), resolved_socket),
         ("LANG".to_string(), resolve_utf8_lang()),
         ("XDG_SESSION_TYPE".to_string(), "wayland".to_string()),
+        ("XDG_CURRENT_DESKTOP".to_string(), "GNOME".to_string()),
         ("GDK_BACKEND".to_string(), "wayland".to_string()),
         ("QT_QPA_PLATFORM".to_string(), "wayland".to_string()),
         ("CLUTTER_BACKEND".to_string(), "wayland".to_string()),

@@ -259,11 +259,13 @@ class KeyHud(Gtk.Window):
         self.connect("draw", self._on_draw)
         self.connect("realize", self._make_click_through)
         self.connect("map", self._make_click_through)
+        self.connect("size-allocate", self._make_click_through)
         GLib.timeout_add(TICK_MS, self._tick)
 
     # ---- window plumbing
 
     def _make_click_through(self, *_args) -> None:
+        self.input_shape_combine_region(cairo.Region())
         gdk_window = self.get_window()
         if gdk_window is not None:
             gdk_window.input_shape_combine_region(cairo.Region(), 0, 0)

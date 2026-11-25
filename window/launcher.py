@@ -765,6 +765,7 @@ def prepare_command(
     env = {
         "WAYLAND_DISPLAY": resolved_socket,
         "XDG_SESSION_TYPE": "wayland",
+        "XDG_CURRENT_DESKTOP": "GNOME",
         "GDK_BACKEND": "wayland",
         "QT_QPA_PLATFORM": "wayland",
         "CLUTTER_BACKEND": "wayland",
@@ -813,8 +814,8 @@ def prepare_command(
     if app_spec.runtime in (RuntimeType.CHROMIUM, RuntimeType.ELECTRON):
         flags = [
             f"--user-data-dir={user_data_path}",
-            # Use the isolated in-project agent keyring
-            "--password-store=gnome-libsecret",
+            # Basic avoids interactive gcr-prompter Unlock Keyring dialogs in headless sessions.
+            "--password-store=basic",
             # Enable DOM accessibility tree
             "--force-renderer-accessibility",
             "--ozone-platform=wayland",

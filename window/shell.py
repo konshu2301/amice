@@ -531,6 +531,7 @@ class DesktopShellWindow(Gtk.Window):
         self.search_entry.set_size_request(460, 42)
         self.search_entry.connect("search-changed", self._on_search_changed)
         self.search_entry.connect("activate", self._on_search_activate)
+        self.search_entry.connect("changed", self._keep_pointer_visible)
         search_container.pack_start(self.search_entry, True, True, 0)
 
         # Category Pills
@@ -750,6 +751,31 @@ class DesktopShellWindow(Gtk.Window):
             self.flowbox.add(btn)
 
         self.flowbox.show_all()
+
+    def _keep_pointer_visible(self, entry: Gtk.SearchEntry):
+        """GTK3 blanks the pointer over a GtkEntry while typing, until it moves.
+
+        The amice pointer is the agent's cursor (and the keystroke card hangs off
+        it), so put it back right after GTK hides it. GTK blanks the cursor of the
+        entry's text-area GdkWindow, a child of the entry's own window, so the
+        replacement cursor is set on the entry's window and all of its children.
+        """
+        def restore():
+            try:
+                root = entry.get_window()
+                if root is None:
+                    return False
+                cursor = Gdk.Cursor.new_from_name(entry.get_display(), "default")
+                stack = [root]
+                while stack:
+                    win = stack.pop()
+                    win.set_cursor(cursor)
+                    stack.extend(win.get_children())
+            except Exception as exc:
+                print(f"amice: keep-pointer-visible failed: {exc!r}", flush=True)
+            return False
+
+        GLib.idle_add(restore)
 
     def _on_search_changed(self, entry: Gtk.SearchEntry):
         text = entry.get_text().strip()

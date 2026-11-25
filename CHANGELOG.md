@@ -3,6 +3,12 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.7] - 2026-11-25
+
+### Fixed
+- Overlay input pass-through (`window/hud.py`): enforced widget-level `input_shape_combine_region` on `realize`, `map`, and `size-allocate` so the full-output `KeyHud` layer-shell surface never intercepts Dock or Show Applications clicks on Wayland.
+- Desktop app launching (`native/src/launcher.rs`, `window/launcher.py`): exported `XDG_CURRENT_DESKTOP=GNOME` so GNOME Control Center (`Settings`) launches cleanly under `labwc`, and aligned Python's Chromium/Electron launcher to `--password-store=basic` to prevent `gcr-prompter` keyring unlock deadlocks.
+
 ## [0.3.6] - 2026-11-25
 
 ### Changed

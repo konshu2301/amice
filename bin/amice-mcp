@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# amice v0.3.6 stdio MCP entrypoint (native Rust binary, auto-builds if missing).
+# amice v0.3.7 stdio MCP entrypoint (native Rust binary, auto-builds if missing).
 
 set -euo pipefail
 

@@ -3,7 +3,7 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.2] - 2026-11-25
 
 ### Fixed
 - Desktop shell: the amice pointer now stays visible while typing in the app search box. GTK3 blanks the pointer over a `GtkEntry` until it moves, which hid the agent's cursor; the shell now restores the cursor on the entry's window tree right after each edit (`_keep_pointer_visible` in `window/shell.py`).

@@ -695,6 +695,80 @@ fn button_code(name: &str) -> Result<u32, String> {
     }
 }
 
+/// Last known virtual-pointer position, persisted so separate amice processes agree.
+fn load_pointer_pos(out_w: i32, out_h: i32) -> (i32, i32) {
+    if let Ok(raw) = std::fs::read_to_string(crate::paths::pointer_pos_file()) {
+        let mut it = raw.split_whitespace().filter_map(|v| v.parse::<i32>().ok());
+        if let (Some(x), Some(y)) = (it.next(), it.next()) {
+            return (x.clamp(0, out_w), y.clamp(0, out_h));
+        }
+    }
+    (out_w / 2, out_h / 2)
+}
+
+fn store_pointer_pos(x: i32, y: i32) {
+    let _ = std::fs::write(crate::paths::pointer_pos_file(), format!("{x} {y}"));
+}
+
+/// Forget the remembered pointer position (called when a fresh display starts).
+pub fn reset_pointer_pos() {
+    let _ = std::fs::remove_file(crate::paths::pointer_pos_file());
+}
+
+fn smooth_pointer_enabled() -> bool {
+    !std::env::var("AMICE_POINTER_SMOOTH")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        .unwrap_or(false)
+}
+
+fn ease_in_out_cubic(t: f64) -> f64 {
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+/// Move the virtual pointer to `to`, easing from `from` so the cursor glides
+/// instead of teleporting. Set AMICE_POINTER_SMOOTH=off for instant moves.
+fn glide_pointer(
+    vptr: &ZwlrVirtualPointerV1,
+    conn: &Connection,
+    from: (i32, i32),
+    to: (i32, i32),
+    out_w: i32,
+    out_h: i32,
+) {
+    let send = |x: f64, y: f64| {
+        vptr.motion_absolute(
+            millis_now(),
+            x.round().clamp(0.0, out_w as f64) as u32,
+            y.round().clamp(0.0, out_h as f64) as u32,
+            out_w as u32,
+            out_h as u32,
+        );
+        vptr.frame();
+        let _ = conn.flush();
+    };
+    let (fx, fy) = (from.0 as f64, from.1 as f64);
+    let (tx, ty) = (to.0 as f64, to.1 as f64);
+    let dist = ((tx - fx).powi(2) + (ty - fy).powi(2)).sqrt();
+    if !smooth_pointer_enabled() || dist < 3.0 {
+        send(tx, ty);
+        return;
+    }
+    let duration_ms = (140.0 + dist * 0.5).clamp(140.0, 520.0);
+    let frame_ms = 12.0;
+    let steps = (duration_ms / frame_ms).ceil() as u32;
+    for i in 1..=steps {
+        let t = ease_in_out_cubic(i as f64 / steps as f64);
+        send(fx + (tx - fx) * t, fy + (ty - fy) * t);
+        if i < steps {
+            std::thread::sleep(Duration::from_millis(frame_ms as u64));
+        }
+    }
+}
+
 pub fn pointer_move(x: i32, y: i32, wayland_socket: Option<&str>) -> Result<(), String> {
     let (conn, mut eq, mut state) = connect_wayland(wayland_socket)?;
     let mgr = state
@@ -714,12 +788,12 @@ pub fn pointer_move(x: i32, y: i32, wayland_socket: Option<&str>) -> Result<(), 
 
     let out_w = state.outputs.first().map(|o| o.width).filter(|&w| w > 0).unwrap_or(1280);
     let out_h = state.outputs.first().map(|o| o.height).filter(|&h| h > 0).unwrap_or(720);
-    let tx = x.clamp(0, out_w) as u32;
-    let ty = y.clamp(0, out_h) as u32;
+    let tx = x.clamp(0, out_w);
+    let ty = y.clamp(0, out_h);
 
-    vptr.motion_absolute(millis_now(), tx, ty, out_w as u32, out_h as u32);
-    vptr.frame();
-    let _ = conn.flush();
+    let from = load_pointer_pos(out_w, out_h);
+    glide_pointer(&vptr, &conn, from, (tx, ty), out_w, out_h);
+    store_pointer_pos(tx, ty);
     let _ = eq.roundtrip(&mut state);
     vptr.destroy();
     let _ = eq.roundtrip(&mut state);
@@ -752,16 +826,13 @@ pub fn pointer_click(
     if let (Some(cx), Some(cy)) = (x, y) {
         let out_w = state.outputs.first().map(|o| o.width).filter(|&w| w > 0).unwrap_or(1280);
         let out_h = state.outputs.first().map(|o| o.height).filter(|&h| h > 0).unwrap_or(720);
-        vptr.motion_absolute(
-            millis_now(),
-            cx.clamp(0, out_w) as u32,
-            cy.clamp(0, out_h) as u32,
-            out_w as u32,
-            out_h as u32,
-        );
-        vptr.frame();
-        let _ = conn.flush();
-        std::thread::sleep(Duration::from_millis(45));
+        let to = (cx.clamp(0, out_w), cy.clamp(0, out_h));
+        let from = load_pointer_pos(out_w, out_h);
+        glide_pointer(&vptr, &conn, from, to, out_w, out_h);
+        store_pointer_pos(to.0, to.1);
+        // Let the cursor visibly settle on the target before pressing.
+        let settle = if smooth_pointer_enabled() { 70 } else { 45 };
+        std::thread::sleep(Duration::from_millis(settle));
     }
 
     let t0 = millis_now();
@@ -1009,7 +1080,7 @@ pub fn keyboard_key_combo(combo: &str, wayland_socket: Option<&str>) -> Result<(
     send_virtual_keys(&[sym], mods, wayland_socket)
 }
 
-fn capture_screen_rgb_once(wayland_socket: Option<&str>) -> Result<(RgbFrame, bool), String> {
+fn capture_screen_rgb_once(wayland_socket: Option<&str>, overlay_cursor: bool) -> Result<(RgbFrame, bool), String> {
     let (conn, mut eq, mut state) = connect_wayland(wayland_socket)?;
     let mgr = state
         .screencopy_mgr
@@ -1021,7 +1092,7 @@ fn capture_screen_rgb_once(wayland_socket: Option<&str>) -> Result<(RgbFrame, bo
         .map(|o| o.proxy.clone())
         .ok_or_else(|| "No active wl_output available".to_string())?;
 
-    let frame = mgr.capture_output(0, &output, &eq.handle(), ());
+    let frame = mgr.capture_output(i32::from(overlay_cursor), &output, &eq.handle(), ());
     state.frame_proxy = Some(frame);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(4);
@@ -1126,11 +1197,15 @@ fn capture_screen_rgb_once(wayland_socket: Option<&str>) -> Result<(RgbFrame, bo
 }
 
 pub fn capture_screen_rgb(wayland_socket: Option<&str>) -> Result<RgbFrame, String> {
-    match capture_screen_rgb_once(wayland_socket) {
+    capture_screen_rgb_opts(wayland_socket, false)
+}
+
+fn capture_screen_rgb_opts(wayland_socket: Option<&str>, overlay_cursor: bool) -> Result<RgbFrame, String> {
+    match capture_screen_rgb_once(wayland_socket, overlay_cursor) {
         Ok((frame, _)) => Ok(frame),
         Err(err) if err.contains("frame failed") => {
             std::thread::sleep(Duration::from_millis(50));
-            capture_screen_rgb_once(wayland_socket).map(|(frame, _)| frame)
+            capture_screen_rgb_once(wayland_socket, overlay_cursor).map(|(frame, _)| frame)
         }
         Err(err) => Err(err),
     }
@@ -1140,7 +1215,11 @@ pub fn capture_png_file(path: &std::path::Path, wayland_socket: Option<&str>) ->
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
     }
-    let frame = capture_screen_rgb(wayland_socket)?;
+    // Screenshots include the amice pointer so you can see where it is.
+    let with_cursor = !std::env::var("AMICE_SCREENSHOT_CURSOR")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        .unwrap_or(false);
+    let frame = capture_screen_rgb_opts(wayland_socket, with_cursor)?;
     let file = File::create(path).map_err(|e| format!("create screenshot failed: {e}"))?;
     let w = std::io::BufWriter::new(file);
     let mut encoder = png::Encoder::new(w, frame.width, frame.height);

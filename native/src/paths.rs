@@ -55,6 +55,47 @@ pub fn labwc_cfg_dir() -> PathBuf {
     storage_dir().join("labwc")
 }
 
+pub fn cursors_dir() -> PathBuf {
+    storage_dir().join("cursors")
+}
+
+/// Last known position of the virtual pointer ("x y"), shared between amice processes.
+pub fn pointer_pos_file() -> PathBuf {
+    storage_dir().join("pointer.pos")
+}
+
+/// Make sure the amice Xcursor theme (built from window/assets/amice_pointer.svg)
+/// exists and is current. Returns the theme search root, or None when the theme
+/// is disabled (`AMICE_CURSOR=off`) or could not be built.
+pub fn ensure_cursor_theme() -> Option<PathBuf> {
+    let disabled = std::env::var("AMICE_CURSOR")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "default"))
+        .unwrap_or(false);
+    if disabled {
+        return None;
+    }
+    let root = project_root();
+    let svg = root.join("window").join("assets").join("amice_pointer.svg");
+    let script = root.join("window").join("cursor_theme.py");
+    let built = cursors_dir().join("amice").join("cursors").join("left_ptr");
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let fresh = match mtime(&built) {
+        Some(b) => [mtime(&svg), mtime(&script)].iter().flatten().all(|src| *src <= b),
+        None => false,
+    };
+    if !fresh {
+        if let Some(py) = find_in_path("python3") {
+            let _ = std::process::Command::new(py)
+                .args(["-W", "ignore", "-m", "window.cursor_theme"])
+                .current_dir(&root)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    built.is_file().then(cursors_dir)
+}
+
 pub fn state_file() -> PathBuf {
     storage_dir().join("display.json")
 }

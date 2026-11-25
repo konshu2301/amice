@@ -1202,6 +1202,19 @@ pub fn prepare_command(
         ("AT_SPI_BUS_ADDRESS".to_string(), a11y_addr),
     ]);
 
+    // Draw the virtual pointer (and every app's cursor) as the amice pointer.
+    if let Some(cdir) = crate::paths::ensure_cursor_theme() {
+        env.insert("XCURSOR_THEME".to_string(), "amice".to_string());
+        env.insert("XCURSOR_SIZE".to_string(), "24".to_string());
+        env.insert(
+            "XCURSOR_PATH".to_string(),
+            format!(
+                "{}:/usr/share/icons:/usr/local/share/icons:/usr/share/pixmaps",
+                cdir.to_string_lossy()
+            ),
+        );
+    }
+
     if is_snap || is_flatpak {
         env.insert("DBUS_SESSION_BUS_ADDRESS".to_string(), resolved_host_bus);
     } else if !resolved_private_bus.is_empty() {

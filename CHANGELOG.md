@@ -3,6 +3,16 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- amice pointer: the display's cursor is now the amice pointer (`window/assets/amice_pointer.svg`). `window/cursor_theme.py` renders it into an Xcursor theme under `storage/cursors/amice`, and `XCURSOR_THEME` / `XCURSOR_PATH` / `XCURSOR_SIZE` are passed to labwc and every launched app. Set `AMICE_CURSOR=off` to use the default cursor.
+- Smooth pointer motion: `display_move`, `display_click` and the other click actions glide the virtual pointer to the target (eased, 140-520 ms) before pressing, so the cursor visibly travels to where the click lands. Set `AMICE_POINTER_SMOOTH=off` for instant moves. The last pointer position is kept in `storage/pointer.pos`.
+- `display_screenshot` now includes the cursor; set `AMICE_SCREENSHOT_CURSOR=off` to leave it out.
+
+### Fixed
+- `display_start` treats `amice`, `default` and `desktop` as the default desktop shell, so a model passing the server name as `command` no longer leaves a blank display.
+
 ## [0.3.0] - 2026-11-25
 
 ### Added

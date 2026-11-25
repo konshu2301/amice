@@ -357,7 +357,7 @@ fn update_bus_activation_env(bus_address: &str, wayland_socket: &str, a11y_addre
 
 pub fn parse_command(command: &str) -> Vec<String> {
     let stripped = command.trim();
-    if stripped.is_empty() || stripped == "shell" {
+    if stripped.is_empty() || matches!(stripped, "shell" | "amice" | "default" | "desktop") {
         let py = find_in_path("python3")
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "python3".to_string());
@@ -677,6 +677,7 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>, compositor:
     });
     if let Ok(txt) = serde_json::to_string_pretty(&state) {
         let _ = fs::write(state_file(), txt);
+        crate::wayland::reset_pointer_pos();
     }
 
     json!({

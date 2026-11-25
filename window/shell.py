@@ -896,10 +896,28 @@ class DesktopShellWindow(Gtk.Window):
         return False
 
 
+def _attach_key_hud(win: "DesktopShellWindow") -> None:
+    """Show the agent's keystrokes on an amice card under the pointer tile (window/hud.py).
+
+    Optional: any failure only disables the card, never the shell.
+    """
+    try:
+        from window.hud import KeyHud, hud_enabled
+
+        if not hud_enabled():
+            return
+        hud = KeyHud()
+        hud.show_all()
+        win._key_hud = hud  # keep a reference alive for the lifetime of the shell
+    except Exception as exc:
+        print(f"amice: keystroke card disabled: {exc}", flush=True)
+
+
 def run_shell():
     """Launch the amice Desktop Shell."""
     win = DesktopShellWindow()
     win.show_all()
+    _attach_key_hud(win)
     Gtk.main()
 
 

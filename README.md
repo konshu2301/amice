@@ -76,6 +76,7 @@ amice/
 │   ├── wm.py                   # Foreign-toplevel window manager & window-state/bbox sensor
 │   ├── launcher.py             # Universal runtime detection, XDG search pipeline & sandbox launcher
 │   ├── shell.py                # Native Desktop Shell (Window Strip + Dock + App Grid + Search Bar)
+│   ├── hud.py                  # On-screen keystroke card (click-through overlay under the pointer)
 │   ├── assets/                 # Desktop assets (wallpaper_tahoe_blue.png)
 │   ├── keyring.py              # Isolated in-project SecretService / GNOME Keyring daemon
 │   ├── notify.py               # Headless notification daemon (org.freedesktop.Notifications)

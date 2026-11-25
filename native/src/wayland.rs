@@ -1065,6 +1065,7 @@ fn send_virtual_keys(keysyms: &[String], mods: &[&str], wayland_socket: Option<&
 }
 
 pub fn keyboard_type_text(text: &str, wayland_socket: Option<&str>) -> Result<(), String> {
+    crate::hud::emit_text(text);
     let syms: Vec<String> = text.chars().map(char_keysym).collect();
     send_virtual_keys(&syms, &[], wayland_socket)
 }
@@ -1074,6 +1075,7 @@ pub fn keyboard_key_combo(combo: &str, wayland_socket: Option<&str>) -> Result<(
     if parts.is_empty() {
         return Ok(());
     }
+    crate::hud::emit_combo(combo);
     let key = parts[parts.len() - 1].trim();
     let mods = &parts[..parts.len() - 1];
     let sym = named_keysym(key);

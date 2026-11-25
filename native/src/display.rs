@@ -678,6 +678,7 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>, compositor:
     if let Ok(txt) = serde_json::to_string_pretty(&state) {
         let _ = fs::write(state_file(), txt);
         crate::wayland::reset_pointer_pos();
+        crate::hud::reset();
     }
 
     json!({

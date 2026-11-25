@@ -3,6 +3,11 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Keystroke recording: `keyboard_type_text` and `keyboard_key_combo` (Wayland virtual keyboard, `native/src/wayland.rs`) now append every typed text, single key and shortcut to the HUD feed before sending it, and a fresh `display_start` clears the feed (`native/src/display.rs`). Writing the feed never affects keyboard input; `AMICE_KEY_HUD=off` disables it.
+
 ## [0.3.3] - 2026-11-25
 
 ### Added

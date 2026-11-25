@@ -1,6 +1,7 @@
 mod atspi_client;
 mod cdp;
 mod display;
+mod hud;
 mod inspector;
 mod launcher;
 mod mcp_server;

@@ -64,6 +64,18 @@ pub fn pointer_pos_file() -> PathBuf {
     storage_dir().join("pointer.pos")
 }
 
+/// Keystroke events (JSON lines) for the shell's on-screen card. Lives on tmpfs,
+/// private to the user, so typed text is never written into the project tree.
+/// `AMICE_HUD_FILE` overrides the location (window/hud.py honours it too).
+pub fn hud_file() -> PathBuf {
+    if let Ok(p) = std::env::var("AMICE_HUD_FILE") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    runtime_dir().join("amice").join("hud.jsonl")
+}
+
 /// Make sure the amice Xcursor theme (built from window/assets/amice_pointer.svg)
 /// exists and is current. Returns the theme search root, or None when the theme
 /// is disabled (`AMICE_CURSOR=off`) or could not be built.

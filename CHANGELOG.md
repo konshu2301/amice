@@ -3,7 +3,7 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.5] - 2026-11-25
 
 ### Added
 - On-screen keystroke card (`window/hud.py`): the desktop shell tails the HUD feed and draws what the agent types on an amice card (the same purple rounded tile the pointer carries, colours read from `window/assets/amice_pointer.svg`) right below the pointer tile. Typed text appears as text, keys and shortcuts as key caps such as `[Ctrl] + [L]`; a burst of actions builds one card, which fades out shortly after the last one. The card is a click-through layer-shell OVERLAY surface, so it never takes pointer or keyboard input and is composited into screenshots. The shell attaches it best-effort (a failure only disables the card); set `AMICE_KEY_HUD=off` to turn it off.

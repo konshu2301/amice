@@ -63,14 +63,14 @@ pub fn project_root() -> PathBuf {
     }
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors() {
-            if anc.join("window").join("assets").is_dir() {
+            if anc.join("assets").is_dir() {
                 return anc.to_path_buf();
             }
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
         for anc in cwd.ancestors() {
-            if anc.join("window").join("assets").is_dir() {
+            if anc.join("assets").is_dir() {
                 return anc.to_path_buf();
             }
         }
@@ -84,7 +84,7 @@ pub fn storage_dir() -> PathBuf {
 }
 
 pub fn assets_dir() -> PathBuf {
-    project_root().join("window").join("assets")
+    project_root().join("assets")
 }
 
 fn host_config_home() -> PathBuf {
@@ -1062,7 +1062,7 @@ pub fn load_pointer_svg(_size: u32) -> Option<(Pixmap, i32, i32)> {
     let mut pixmap = Pixmap::new(w, h)?;
     resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
 
-    // Match window/cursor_theme.py: tip = up-left-most solid pixel in arrow quadrant
+    // Cursor hotspot: up-left-most solid pixel in arrow quadrant
     let pdata = pixmap.data();
     let limit_x = 46.min(w);
     let limit_y = 46.min(h);

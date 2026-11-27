@@ -24,7 +24,7 @@ use crate::wayland::{
 };
 use crate::wm::{list_windows_async, window_action_async};
 
-const AMICE_INSTRUCTIONS: &str = r#"amice provides an isolated nested Wayland display session (labwc / cage) for the agent.
+const AMICE_INSTRUCTIONS: &str = r#"amice provides an isolated nested Wayland display session (amice-desk) for the agent.
 Apps launched inside the display run in a dedicated sandbox with an isolated GNOME Keyring,
 private D-Bus session, and separate profiles stored under <project_root>/storage/.
 
@@ -772,7 +772,7 @@ impl AmiceServer {
             "ok": true,
             "running": true,
             "version": get_version(),
-            "compositor": st.get("compositor").cloned().unwrap_or(json!("cage")),
+            "compositor": st.get("compositor").cloned().unwrap_or(json!("amice-desk")),
             "pid": st.get("pid"),
             "socket": sock,
             "app": meta.get("app"),

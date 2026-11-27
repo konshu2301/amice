@@ -15,5 +15,5 @@ storage/
 
 # Local test screenshots
 *.png
-!window/assets/*.png
+!assets/*.png
 *.jpg

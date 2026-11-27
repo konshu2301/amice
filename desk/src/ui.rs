@@ -810,7 +810,7 @@ impl ShellUi {
         }
         self.dock_entries.push(DockEntry::GridToggle);
 
-        // Compute compact dock pill geometry (matching window/shell.py aesthetic)
+        // Compute compact centered dock pill geometry
         let btn_w = 56i32;
         let btn_h = 58i32;
         let spacing = 6i32;

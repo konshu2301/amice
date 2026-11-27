@@ -112,7 +112,7 @@ fn cache_lock() -> &'static Mutex<CatalogCache> {
 pub fn load_app_registry() -> HashMap<String, AppSpec> {
     let mut registry = HashMap::new();
     let cfg_paths = [
-        project_root().join("window").join("apps.json"),
+        project_root().join("apps.json"),
         storage_dir().join("apps.json"),
     ];
     for cfg in cfg_paths {

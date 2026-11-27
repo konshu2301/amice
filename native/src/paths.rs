@@ -13,7 +13,7 @@ pub fn project_root() -> PathBuf {
         if let Some(parent) = exe.parent() {
             if parent.file_name().is_some_and(|n| n == "bin") {
                 if let Some(root) = parent.parent() {
-                    if root.join("window").join("shell.py").exists() {
+                    if root.join("assets").is_dir() || root.join("native").join("Cargo.toml").exists() {
                         return root.to_path_buf();
                     }
                 }
@@ -23,7 +23,7 @@ pub fn project_root() -> PathBuf {
                 if let Some(native_dir) = target_dir.parent() {
                     if native_dir.file_name().is_some_and(|n| n == "native") {
                         if let Some(root) = native_dir.parent() {
-                            if root.join("window").join("shell.py").exists() {
+                            if root.join("assets").is_dir() || root.join("native").join("Cargo.toml").exists() {
                                 return root.to_path_buf();
                             }
                         }
@@ -64,9 +64,9 @@ pub fn pointer_pos_file() -> PathBuf {
     storage_dir().join("pointer.pos")
 }
 
-/// Keystroke events (JSON lines) for the shell's on-screen card. Lives on tmpfs,
+/// Keystroke events (JSON lines) for the compositor HUD card. Lives on tmpfs,
 /// private to the user, so typed text is never written into the project tree.
-/// `AMICE_HUD_FILE` overrides the location (window/hud.py honours it too).
+/// `AMICE_HUD_FILE` overrides the location (`amice-desk` honours it too).
 pub fn hud_file() -> PathBuf {
     if let Ok(p) = std::env::var("AMICE_HUD_FILE") {
         if !p.trim().is_empty() {
@@ -76,9 +76,9 @@ pub fn hud_file() -> PathBuf {
     runtime_dir().join("amice").join("hud.jsonl")
 }
 
-/// Make sure the amice Xcursor theme (built from window/assets/amice_pointer.svg)
-/// exists and is current. Returns the theme search root, or None when the theme
-/// is disabled (`AMICE_CURSOR=off`) or could not be built.
+/// Return any prebuilt Xcursor theme directory for fallback compositors, or None
+/// when disabled (`AMICE_CURSOR=off`). `amice-desk` renders `assets/amice_pointer.svg`
+/// directly in GPU memory without external Xcursor files.
 pub fn ensure_cursor_theme() -> Option<PathBuf> {
     let disabled = std::env::var("AMICE_CURSOR")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "default"))
@@ -86,25 +86,7 @@ pub fn ensure_cursor_theme() -> Option<PathBuf> {
     if disabled {
         return None;
     }
-    let root = project_root();
-    let svg = root.join("window").join("assets").join("amice_pointer.svg");
-    let script = root.join("window").join("cursor_theme.py");
     let built = cursors_dir().join("amice").join("cursors").join("left_ptr");
-    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let fresh = match mtime(&built) {
-        Some(b) => [mtime(&svg), mtime(&script)].iter().flatten().all(|src| *src <= b),
-        None => false,
-    };
-    if !fresh {
-        if let Some(py) = find_in_path("python3") {
-            let _ = std::process::Command::new(py)
-                .args(["-W", "ignore", "-m", "window.cursor_theme"])
-                .current_dir(&root)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-    }
     built.is_file().then(cursors_dir)
 }
 

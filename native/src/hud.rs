@@ -1,9 +1,8 @@
 //! Keystroke HUD feed.
 //!
 //! Every keystroke the agent sends (typed text, single keys, shortcuts) is also
-//! appended, as one JSON line, to a small private file on tmpfs. The desktop
-//! shell (`window/hud.py`) tails it and draws the keystrokes on an amice card
-//! under the cursor tile.
+//! appended, as one JSON line, to a small private file on tmpfs. `amice-desk`
+//! tails it and draws the keystrokes on a badge under the cursor tile.
 //!
 //! The feed is best-effort: a failure here never affects keyboard input.
 //! Set `AMICE_KEY_HUD=off` to stop writing it (and to disable the card).

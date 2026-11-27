@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# amice v0.3.7 stdio MCP entrypoint (native Rust binary, auto-builds if missing).
+# amice v0.4.0 stdio MCP entrypoint (pure-Rust control plane & nested desktop, auto-builds if missing).
 
 set -euo pipefail
 
@@ -14,8 +14,17 @@ export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNT
 BIN="$AMICE_ROOT/bin/amice"
 if [ ! -x "$BIN" ]; then
     cargo build --release --manifest-path "$AMICE_ROOT/native/Cargo.toml" >&2
-    cp "$AMICE_ROOT/native/target/release/amice" "$BIN"
-    chmod 755 "$BIN"
+    cp "$AMICE_ROOT/native/target/release/amice" "$BIN.new"
+    chmod 755 "$BIN.new"
+    mv -f "$BIN.new" "$BIN"
+fi
+
+DESK_BIN="$AMICE_ROOT/bin/amice-desk"
+if [ ! -x "$DESK_BIN" ]; then
+    cargo build --release --manifest-path "$AMICE_ROOT/desk/Cargo.toml" >&2
+    cp "$AMICE_ROOT/desk/target/release/amice-desk" "$DESK_BIN.new"
+    chmod 755 "$DESK_BIN.new"
+    mv -f "$DESK_BIN.new" "$DESK_BIN"
 fi
 
 exec "$BIN" mcp "$@"

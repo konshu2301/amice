@@ -254,7 +254,12 @@ fn start_keyring(bus_address: &str) -> Result<Value, String> {
 }
 
 fn start_notifier(bus_address: &str, log_path: &Path) -> Result<Value, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let local_bin = project_root().join("bin").join("amice");
+    let exe = if local_bin.is_file() {
+        local_bin
+    } else {
+        std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?
+    };
     let mut child = unsafe {
         Command::new(exe)
             .args([

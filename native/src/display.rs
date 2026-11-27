@@ -154,6 +154,14 @@ fn ensure_labwc_config() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+fn desk_binary_path() -> Option<PathBuf> {
+    let local = project_root().join("bin").join("amice-desk");
+    if local.is_file() {
+        return Some(local);
+    }
+    find_in_path("amice-desk")
+}
+
 fn select_compositor(requested: Option<&str>) -> &'static str {
     let pref = requested
         .map(|s| s.trim().to_lowercase())
@@ -165,6 +173,15 @@ fn select_compositor(requested: Option<&str>) -> &'static str {
         .unwrap_or_default();
     if pref == "cage" {
         return "cage";
+    }
+    if pref == "labwc" {
+        return if find_in_path("labwc").is_some() { "labwc" } else { "cage" };
+    }
+    if matches!(pref.as_str(), "amice-desk" | "desk" | "amice") && desk_binary_path().is_some() {
+        return "amice-desk";
+    }
+    if desk_binary_path().is_some() {
+        return "amice-desk";
     }
     if find_in_path("labwc").is_some() {
         "labwc"
@@ -396,7 +413,7 @@ fn shell_split(s: &str) -> Vec<String> {
     out
 }
 
-fn shell_join(args: &[String]) -> String {
+pub fn shell_join(args: &[String]) -> String {
     args.iter()
         .map(|a| {
             if a.is_empty()
@@ -501,6 +518,11 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>, compositor:
 
     cleanup_nested_sockets();
 
+    let is_builtin_shell = command.as_ref().is_none_or(|c| {
+        c.is_empty()
+            || (c.len() == 1 && matches!(c[0].as_str(), "shell" | "amice" | "default" | "desktop"))
+            || (c.len() == 3 && c[1] == "-m" && c[2] == "window.shell")
+    });
     let default_cmd = match command {
         Some(c) if !c.is_empty() && !(c.len() == 1 && c[0] == "shell") => c,
         _ => parse_command(""),
@@ -566,7 +588,21 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>, compositor:
     }
     comp_env.remove("DISPLAY");
 
-    let (comp_cmd, log_path) = if comp_name == "labwc" {
+    let (comp_cmd, log_path) = if comp_name == "amice-desk" {
+        let bin = desk_binary_path()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "amice-desk".to_string());
+        comp_env.insert(
+            "AMICE_ROOT".to_string(),
+            project_root().to_string_lossy().to_string(),
+        );
+        let mut c = vec![bin];
+        if !is_builtin_shell {
+            c.push("-s".to_string());
+            c.push(shell_join(&prepared.argv));
+        }
+        (c, logs_dir().join("amice-desk.out"))
+    } else if comp_name == "labwc" {
         let cfg_dir = match ensure_labwc_config() {
             Ok(c) => c,
             Err(e) => {

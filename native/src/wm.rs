@@ -300,6 +300,12 @@ pub async fn list_windows_async(wayland_socket: Option<&str>, include_atspi: boo
         .map(|raw| enrich_window(raw, &metas, &frames, (out_w, out_h)))
         .collect();
 
+    if compositor == "amice-desk" {
+        if let Some(state) = crate::desk::state(sock.as_deref()) {
+            crate::desk::apply_geometry(&mut windows, &state);
+        }
+    }
+
     let active_idx = windows
         .iter()
         .position(|w| w.get("activated").and_then(Value::as_bool) == Some(true));

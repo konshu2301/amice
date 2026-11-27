@@ -189,6 +189,12 @@ impl UnifiedInspector {
     ) -> Value {
         let ctx = self.resolve_window_context(app_name).await;
         let win = ctx.get("window").cloned().unwrap_or(Value::Null);
+        let asks_shell = app_name.is_none_or(|a| matches!(a, "" | "shell" | "amice" | "desktop"));
+        if win.is_null() && asks_shell {
+            if let Some(res) = crate::desk::shell_elements(query, role) {
+                return res;
+            }
+        }
         let active_window = ctx.get("active_window").cloned().unwrap_or(Value::Null);
         let eff_app = ctx
             .get("effective_app")

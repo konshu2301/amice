@@ -1,5 +1,6 @@
 mod atspi_client;
 mod cdp;
+mod desk;
 mod display;
 mod hud;
 mod inspector;
@@ -148,6 +149,9 @@ async fn main() {
                 "{}",
                 serde_json::to_string_pretty(&start(cmd, None, None)).unwrap_or_default()
             );
+        }
+        "launch" if args.len() > 2 => {
+            println!("{}", crate::display::launch_app(&crate::display::shell_join(&args[2..])));
         }
         "stop" => {
             println!("{}", serde_json::to_string_pretty(&stop()).unwrap_or_default());

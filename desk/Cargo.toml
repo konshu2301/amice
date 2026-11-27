@@ -1,0 +1,22 @@
+[package]
+name = "amice-desk"
+version = "0.1.0"
+edition = "2024"
+description = "amice's own nested Wayland desktop and compositor"
+
+[dependencies]
+smithay = { version = "0.7", default-features = false, features = ["backend_egl", "wayland_frontend", "desktop", "renderer_gl"] }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-egl = "0.32"
+wayland-protocols = { version = "0.32", features = ["client"] }
+tiny-skia = "0.11"
+ttf-parser = "0.25"
+resvg = { version = "0.45", default-features = false }
+png = "0.17"
+zune-jpeg = "0.5"
+xkbcommon = "0.8"
+
+[profile.release]
+strip = true
+
+[workspace]

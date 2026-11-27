@@ -3,6 +3,15 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.8] - 2026-11-27
+
+### Added
+- Native compositor state bridge (`native/src/desk.rs`): reads exact `amice-desk` window geometry (`desk-<socket>.json`) and clickable shell elements (`display_wm`/`inspector.rs`), adds `amice launch` CLI subcommand, and selects `amice-desk` when installed (`native/src/display.rs`).
+- Host desktop sync (`window/hostsync.py`): mirrors host GNOME favorites and wallpaper into the nested desktop shell and watches XDG application directories via GIO.
+
+### Fixed
+- Filtered desktop entries by `OnlyShowIn`/`NotShowIn` desktop environment rules and proper user `.desktop` shadowing (`window/launcher.py`, `window/shell.py`).
+
 ## [0.3.7] - 2026-11-25
 
 ### Fixed

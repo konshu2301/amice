@@ -1,4 +1,4 @@
-# amice v0.3.7
+# amice v0.3.8
 
 **A Universal, Sandbox-Preserving Agent-Desktop Runtime Environment — Native Rust Control Plane + GTK3 Layer-Shell Desktop.**
 

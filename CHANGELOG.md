@@ -3,6 +3,12 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-11-27
+
+### Changed
+- Completed pure-Rust workspace consolidation: retired legacy Python modules (`window/`, `input/`, `inspector/`, `mcp/`), C helpers (`bin/amice-toplevel`, `window/src/amice_toplevel.c`), `bin/wlrctl`, and `labwc` patches/binaries.
+- Moved runtime pointer & wallpaper assets to `assets/` and updated `bin/amice-mcp`, `native/`, and `desk/` (`Cargo.toml` versions aligned to `0.4.0`) to resolve `assets/` and build both `bin/amice` and `bin/amice-desk` cleanly without Python dependencies.
+
 ## [0.3.9] - 2026-11-27
 
 ### Added

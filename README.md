@@ -1,6 +1,6 @@
-# amice v0.3.9
+# amice v0.4.0
 
-**A Universal, Sandbox-Preserving Agent-Desktop Runtime Environment — Native Rust Control Plane + GTK3 Layer-Shell Desktop.**
+**A Universal, Sandbox-Preserving Agent-Desktop Runtime Environment — 100% Pure-Rust Control Plane (`amice`) + Nested Wayland Compositor & Shell (`amice-desk`).**
 
 ---
 
@@ -8,7 +8,10 @@
 
 `amice` provides autonomous AI coding assistants, computer-use agents, and automation frameworks with a clean, dedicated desktop operating environment.
 
-Unlike traditional browser-only automation or fragile vision-based screenshot loops, `amice` pairs a **native Rust control plane (`native/`, compiled binary `bin/amice`)** with a **GTK3 Layer-Shell interactive desktop (`window/shell.py`)**: an **isolated nested Wayland stacking compositor (`labwc`, with `cage` fallback)**, **direct Wayland multi-window/input/screencopy protocols (`wayland-client`)**, a **private D-Bus session, Keyring, and built-in Rust notification daemon (`zbus`)**, a **unified window-aware UI & color inspector (CDP WebSockets + pure-Rust AT-SPI2 + in-memory RGB pixel sampling)**, and a **9 ms stdio `rmcp` MCP server**.
+Unlike traditional browser-only automation or fragile vision-based screenshot loops, `amice` runs a **100% pure-Rust desktop & control architecture** with zero Python, GTK, `labwc`, `winit`, or external CLI helper dependencies:
+
+- **Nested Wayland Compositor & Shell (`desk/`, compiled binary `bin/amice-desk`)**: Dedicated Smithay 0.7 Wayland compositor running directly on `wayland-client` + `wayland-egl` + hardware OpenGL ES (`AMD Radeon` / Mesa, while leaving child apps full GPU access). Renders rounded desktop corners, server-side window decorations, an integrated Dock synced with GNOME favorites & running windows, real-time App Grid & Search Bar filtered by desktop rules (`OnlyShowIn`/`NotShowIn`), GPU-resident textures, and a keystroke HUD card (`~32.7 MB` PSS, `~0.13%` idle CPU).
+- **Native Rust Control Plane & MCP Server (`native/`, compiled binary `bin/amice`)**: Direct `rmcp` stdio MCP server (`~6 MB` PSS, zero Python runtime), direct `wayland-client` protocols (`zwlr_foreign_toplevel_manager_v1`, `zwlr_virtual_pointer_manager_v1`, `zwp_virtual_keyboard_manager_v1`, `zwlr_screencopy_manager_v1`), private D-Bus / GNOME Keyring supervision & `zbus` notification daemon, and unified UI/color inspection (CDP WebSockets + pure-Rust AT-SPI2 + in-memory framebuffer sampling).
 
 ---
 
@@ -38,24 +41,24 @@ Unlike traditional browser-only automation or fragile vision-based screenshot lo
 - **Direct Launch Option**: `display_search(query="...", launch_first=True)` finds the top match and immediately launches it in a single operation.
 
 ### 4. Interactive Desktop Shell & Multi-Window Management
-- **Background Layer-Shell Desktop (`window/shell.py`)**: Anchors cleanly beneath application windows (`GtkLayerShell.Layer.BOTTOM` under `labwc`), surfacing automatically whenever windows float or minimize:
-  - **Top Search Bar**: Instant real-time filtering across all installed applications.
+- **Integrated Rust Compositor Shell (`desk/src/ui.rs`, `desk/src/state.rs`)**: GPU-composited desktop rendered inside `amice-desk` beneath client windows:
+  - **Top Search Bar**: Instant real-time filtering across installed desktop applications with live directory reload.
   - **Category Pills**: Quick category filtering (`All`, `Development`, `Internet`, `Office`, `Graphics`, `Media`, `System`, `Utilities`).
-  - **App Grid (App List)**: Responsive multi-column grid of application tiles with real system icons.
-  - **Unified Bottom Dock**: Centered dock displaying real application icons for active and minimized windows (with active/floating/minimized status pills), optional explicit pins, and the 9-dots "Show Applications" toggle.
-- **Compositor Multi-Window Sensing & Control (`window/wm.py`, `bin/amice-toplevel`)**: Direct `zwlr_foreign_toplevel_manager_v1` integration supporting `minimize`, `unminimize`, `maximize`, `unmaximize`, `restore`, `fullscreen`, `focus`, `close`, and `minimize_all`, while sensing `minimized`, `maximized`, `activated`, `visible`, `occluded`, and centered floating screen bounding boxes.
-- **100% AT-SPI2 Semantic Accessibility**: All shell buttons, docked window icons, app tiles, and search entries export full accessibility nodes, allowing agents to click icons or type in search semantically via `display_insta_click()`.
+  - **App Grid (App List)**: Responsive multi-column grid of application tiles with SVG/PNG/JPEG system icons and `OnlyShowIn`/`NotShowIn` filtering.
+  - **Unified Bottom Dock**: Centered floating pill dock displaying real icons for host GNOME favorites, optional custom pins (`storage/dock.json`), active and minimized windows (with status pills), and the 9-dots "Show Applications" toggle.
+- **Compositor Multi-Window Sensing & Control (`native/src/wm.rs`, `native/src/desk.rs`)**: Direct `zwlr_foreign_toplevel_manager_v1` integration paired with exact compositor state publishing (`desk-<socket>.json`) supporting `minimize`, `unminimize`, `maximize`, `unmaximize`, `restore`, `fullscreen`, `focus`, `close`, and `minimize_all`, while sensing `minimized`, `maximized`, `activated`, `visible`, `occluded`, and exact screen bounding boxes.
+- **Interactive Shell Inspection**: All Dock buttons, search bar, categories, and App Grid tiles are exposed directly through `display_elements()` and `display_insta_click()`.
 
 ### 5. Multi-Engine Unified Inspector & Semantic Input
-- **Window-Aware Unified Routing (`inspector/unified.py`)**: Automatically targets the active foreground window (falling back to the desktop shell when all app windows are minimized), shifts centered floating window coordinates into global screen space, blocks/warns on minimized targets instead of issuing stale blind clicks, and merges button/layout color extraction (`theme`, `background`, `surface`, `accent`, `foreground`, `border`) directly alongside text and coordinate discovery:
-  - **CDP Inspector (`inspector/cdp.py`)**: High-speed DOM tree extraction, CSS computed color resolution, bounding box computation, tab lifecycle management, and off-screen element auto-scroll for web browsers.
-  - **AT-SPI2 Inspector (`inspector/atspi.py`)**: Universal Linux accessibility tree inspection for native GTK, Qt, Gecko, and Electron applications, filtering out unmapped `INT32_MIN` widget sentinel extents and paired with in-memory `grim` PPM compositor pixel sampling for native widget and window layout colors.
+- **Window-Aware Unified Routing (`native/src/inspector.rs`)**: Automatically targets the active foreground window (falling back to the `amice-desk` shell when all app windows are minimized), shifts window coordinates into global screen space, blocks/warns on minimized targets instead of issuing stale blind clicks, and merges button/layout color extraction (`theme`, `background`, `surface`, `accent`, `foreground`, `border`) directly alongside text and coordinate discovery:
+  - **CDP Inspector (`native/src/cdp.rs`)**: High-speed DOM tree extraction via pooled `tokio-tungstenite` WebSockets, CSS computed color resolution, bounding box computation, tab lifecycle management, and off-screen element auto-scroll for web browsers.
+  - **AT-SPI2 Inspector (`native/src/atspi_client.rs`)**: Pure-Rust `zbus` accessibility tree inspection for native GTK, Qt, Gecko, and Electron applications, filtering out unmapped `INT32_MIN` widget sentinel extents and paired with in-memory `zwlr_screencopy` pixel sampling for native widget and window layout colors.
 - **Off-Screen Auto-Scroll**: When clicking elements marked `in_viewport: false`, `amice` automatically scrolls the target into the center of the viewport before dispatching pointer events.
-- **Pure Wayland Virtual Input (`input/driver.py`)**: Direct virtual pointer and keyboard automation using Wayland protocols (`wlrctl`, `wtype`), keeping the host mouse and keyboard completely undisturbed.
+- **Pure Wayland Virtual Input (`native/src/wayland.rs`, `desk/src/wlr.rs`)**: Direct virtual pointer and keyboard automation over Wayland protocols, keeping the host mouse and keyboard completely undisturbed.
 
 ### 6. Headless Session D-Bus & Notification Daemon
 - **Session Bus (`dbus-daemon --fork`)**: Dedicated persistent private bus for all child processes in the display.
-- **Agent Notifier (`window/notify.py`)**: Implements `org.freedesktop.Notifications` to prevent desktop notification service crashes inside kiosk compositors, while logging all alerts to `<project_root>/storage/logs/notifications.jsonl`.
+- **Agent Notifier (`native/src/display.rs`)**: Built-in Rust `zbus` `org.freedesktop.Notifications` service inside `bin/amice notify`, logging alerts to `<project_root>/storage/logs/notifications.jsonl`.
 
 ---
 
@@ -63,38 +66,20 @@ Unlike traditional browser-only automation or fragile vision-based screenshot lo
 
 ```
 amice/
-├── VERSION                     # Single source of truth for semantic version (0.3.7)
+├── VERSION                     # Single source of truth for semantic version (0.4.0)
 ├── CHANGELOG.md                # Release notes following Keep a Changelog + SemVer
 ├── README.md                   # Complete architectural guide & documentation
-├── native/                     # Primary Rust control plane & rmcp MCP server
-│   ├── Cargo.toml              # Rust dependencies (rmcp, wayland-client, atspi, zbus, goblin)
-│   └── src/                    # Native WM, virtual input, screencopy/colors, CDP, AT-SPI2, launcher
-├── bin/                        # Compiled native binary (bin/amice), MCP wrapper (amice-mcp), helpers
-├── window/                     # Session management, WM & desktop execution
-│   ├── display.py              # Wayland compositor lifecycle (labwc/cage), D-Bus activation & keyring
-│   ├── wm.py                   # Foreign-toplevel window manager & window-state/bbox sensor
-│   ├── launcher.py             # Universal runtime detection, XDG search pipeline & sandbox launcher
-│   ├── shell.py                # Native Desktop Shell (Window Strip + Dock + App Grid + Search Bar)
-│   ├── hud.py                  # On-screen keystroke card (click-through overlay under the pointer)
-│   ├── assets/                 # Desktop assets (wallpaper_tahoe_blue.png)
-│   ├── keyring.py              # Isolated in-project SecretService / GNOME Keyring daemon
-│   ├── notify.py               # Headless notification daemon (org.freedesktop.Notifications)
-│   ├── protocols/              # Wayland protocol XML specifications
-│   ├── src/                    # C helper sources (amice_toplevel.c)
-│   └── apps.json               # Optional user override registry (defaults to empty {})
-├── inspector/                  # Multi-engine layout & control inspection
-│   ├── unified.py              # Window-aware unified inspector router
-│   ├── atspi.py                # Universal Linux AT-SPI2 accessibility tree inspector
-│   └── cdp.py                  # Chrome DevTools Protocol DOM & tab inspector
-├── input/                      # Wayland virtual input automation
-│   └── driver.py               # Semantic & coordinate pointer/keyboard driver (wlrctl, wtype)
-├── mcp/                        # FastMCP tools interface
-│   ├── server.py               # Stdio MCP tool definitions
-│   └── install.py              # Antigravity connector & mcp_config.json installer
-└── storage/                    # Strictly isolated in-project storage
+├── assets/                     # Pointer SVG (`amice_pointer.svg`) & fallback wallpaper
+├── desk/                       # Pure-Rust nested Wayland compositor & desktop shell (`amice-desk`)
+│   ├── Cargo.toml              # Smithay, wayland-client/egl, tiny-skia, ttf-parser, resvg, png, zune-jpeg
+│   └── src/                    # Host Wayland/EGL backend, compositor state, shell UI, JSON, app sync, wlr
+├── native/                     # Primary Rust control plane & rmcp MCP server (`amice`)
+│   ├── Cargo.toml              # Rust dependencies (rmcp, wayland-client, atspi, zbus, goblin, tokio-tungstenite)
+│   └── src/                    # Native WM, virtual input, screencopy/colors, CDP, AT-SPI2, launcher, desk bridge
+├── bin/                        # Compiled binaries (`amice`, `amice-desk`) & MCP wrapper (`amice-mcp`)
+└── storage/                    # Strictly isolated in-project runtime storage (gitignored)
     ├── dock.json               # Pinned dock application configuration
     ├── display.json            # Active display runtime state & PIDs
-    ├── labwc/                  # Generated isolated labwc rc.xml & theme configuration
     ├── keyrings/               # Isolated GNOME Keyring storage
     ├── profiles/               # Per-app sandboxed user data & profiles
     └── logs/                   # Notifications, compositor logs, screenshots
@@ -127,7 +112,7 @@ The `amice` server exposes a rich suite of MCP tools for agent automation:
 | `display_insta_click` | `name`, `app=""`, `action="click"`, `text=""`, `nth=0` | Locate element by name, auto-scroll into view, block/warn if minimized, and click/type. |
 | `display_tabs` | `action="list"`, `target_id=""`, `url=""` | Manage browser tabs (`list`, `switch`, `new`, `close`, `navigate`). |
 | `display_scroll` | `dy=10`, `dx=0` | Scroll pointer vertically (`dy`, positive=down) or horizontally (`dx`). |
-| `display_screenshot` | `output_path=""` | Capture display screenshot via `grim` to specified path or `storage/logs/`. |
+| `display_screenshot` | `output_path=""` | Capture display screenshot natively via `zwlr_screencopy` to specified path or `storage/logs/`. |
 
 ### Direct Input Automation
 | Tool | Arguments | Description |
@@ -214,29 +199,28 @@ dev_apps = display_applist(category="Development")
 
 ---
 
-## Prerequisites & Installation
+## Prerequisites & Building
 
 ### System Dependencies (Ubuntu / Debian)
 ```bash
 sudo apt update
-sudo apt install -y labwc cage wlrctl wtype grim dbus-x11 gnome-keyring python3-gi gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1 gir1.2-atspi-2.0 libwayland-dev wayland-protocols
+sudo apt install -y cargo rustc pkg-config libwayland-dev libegl-dev libxkbcommon-dev dbus-x11 gnome-keyring at-spi2-core
 ```
 
-### Python Dependencies
+### Build, Register & Run
 ```bash
-pip install websocket-client
-# FastMCP server dependency (optional, for MCP interface):
-pip install fastmcp
-```
+# Build native control plane and nested compositor
+cargo build --release --manifest-path native/Cargo.toml && cp native/target/release/amice bin/amice
+cargo build --release --manifest-path desk/Cargo.toml && cp desk/target/release/amice-desk bin/amice-desk
 
-### Starting & Registering the MCP Server
-```bash
 # Register ~/.local/bin/amice-connector and ~/.gemini/config/mcp_config.json automatically
-python3 -m mcp.install
+./bin/amice install
 
 # Or invoke the stdio MCP entrypoint directly
 ./bin/amice-mcp
 
-# Or start the desktop shell directly in the nested display
-python3 -m window.display start
+# Or start / inspect the nested desktop from CLI
+./bin/amice start
+./bin/amice status
+./bin/amice stop
 ```

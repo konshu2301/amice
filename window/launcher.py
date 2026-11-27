@@ -29,6 +29,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from window.hostsync import is_shown
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STORAGE_DIR = PROJECT_ROOT / "storage"
@@ -385,7 +387,7 @@ def parse_desktop_file(file_path: Path) -> Optional[Dict[str, Any]]:
         return None
     if not data.get("Exec") or not data.get("Name"):
         return None
-    if data.get("NoDisplay", "").lower() == "true" or data.get("Hidden", "").lower() == "true":
+    if not is_shown(data):
         return None
 
     raw_exec = data.get("Exec", "")
@@ -421,8 +423,13 @@ def get_installed_applications(force_refresh: bool = False) -> List[Dict[str, An
         return _APP_CATALOG_CACHE["apps"]
 
     apps = {}
+    seen_ids = set()
     for d in get_desktop_search_dirs():
         for p in d.glob("*.desktop"):
+            # The first directory wins for an id, even when that file hides the app.
+            if p.stem in seen_ids:
+                continue
+            seen_ids.add(p.stem)
             entry = parse_desktop_file(p)
             if entry:
                 key = entry["name"].lower()

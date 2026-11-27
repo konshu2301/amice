@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, Gdk, GdkPixbuf, GLib
+from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib
 
 try:
     gi.require_version("GtkLayerShell", "0.1")
@@ -29,10 +29,12 @@ except Exception:
 from window.launcher import (
     STORAGE_DIR,
     prepare_command,
+    get_desktop_search_dirs,
     get_installed_applications,
     search_applications,
 )
 from window.display import register_launched_app
+from window.hostsync import favorite_ids, wallpaper_path
 from window.wm import list_windows as wm_list_windows, window_action as wm_window_action
 
 DOCK_CONFIG_FILE = STORAGE_DIR / "dock.json"
@@ -41,11 +43,14 @@ DEFAULT_WALLPAPER_FILE = ASSETS_DIR / "wallpaper_tahoe_blue.png"
 
 
 def resolve_wallpaper_path() -> Optional[Path]:
-    """Return custom wallpaper under storage/wallpaper.* or the bundled Tahoe Blue wallpaper."""
+    """Return storage/wallpaper.*, else the host wallpaper, else the bundled one."""
     for ext in ("png", "jpg", "jpeg", "webp"):
         cand = STORAGE_DIR / f"wallpaper.{ext}"
         if cand.is_file():
             return cand
+    host = wallpaper_path()
+    if host and GdkPixbuf.Pixbuf.get_file_info(str(host))[0] is not None:
+        return host
     if DEFAULT_WALLPAPER_FILE.is_file():
         return DEFAULT_WALLPAPER_FILE
     return None
@@ -440,6 +445,15 @@ class WallpaperCanvas(Gtk.DrawingArea):
             self._scrim_alpha = alpha
             self.queue_draw()
 
+    def refresh_if_changed(self) -> None:
+        path = resolve_wallpaper_path()
+        try:
+            mtime = path.stat().st_mtime if path else None
+        except OSError:
+            return
+        if (path, mtime) != (self._src_path, self._src_mtime):
+            self.queue_draw()
+
     def _ensure_source(self):
         path = resolve_wallpaper_path()
         if not path:
@@ -549,6 +563,8 @@ class DesktopShellWindow(Gtk.Window):
         self._build_ui()
         self._populate_grid(self.all_apps)
         GLib.timeout_add_seconds(2, self._check_dock_reload)
+        GLib.timeout_add_seconds(2, self._check_host_sync)
+        self._watch_app_dirs()
         GLib.timeout_add(700, self._sync_windows)
 
         self.connect("key-press-event", self._on_key_press)
@@ -671,9 +687,54 @@ class DesktopShellWindow(Gtk.Window):
             pass
         return True
 
+    def _watch_app_dirs(self) -> None:
+        """Refresh the grid when apps are installed, changed or removed."""
+        self._app_monitors = []
+        self._reload_timer_id: Optional[int] = None
+        for directory in get_desktop_search_dirs():
+            monitor = Gio.File.new_for_path(str(directory)).monitor_directory(
+                Gio.FileMonitorFlags.WATCH_MOVES, None)
+            monitor.connect("changed", self._on_app_dir_changed)
+            self._app_monitors.append(monitor)
+
+    def _on_app_dir_changed(self, *_args) -> None:
+        # Package installs touch many files, so wait for a quiet second.
+        if self._reload_timer_id is not None:
+            GLib.source_remove(self._reload_timer_id)
+        self._reload_timer_id = GLib.timeout_add(1000, self._reload_apps)
+
+    def _reload_apps(self) -> bool:
+        self._reload_timer_id = None
+        self.all_apps = get_installed_applications(force_refresh=True)
+        self._app_index = None
+        text = self.search_entry.get_text().strip()
+        if text or self.current_category:
+            self._populate_grid(search_applications(
+                query=text, category=self.current_category, limit=60))
+        else:
+            self._populate_grid(self.all_apps)
+        self._build_dock()
+        return False
+
+    def _check_host_sync(self) -> bool:
+        """Pick up changes to the host's favorites and wallpaper."""
+        if tuple(favorite_ids()) != self._favorites:
+            self._build_dock()
+        self.wallpaper.refresh_if_changed()
+        return True
+
+    def _pinned_or_favorites(self) -> List[Dict[str, Any]]:
+        """Items from storage/dock.json, else the host's dash favorites."""
+        self._favorites = tuple(favorite_ids())
+        pinned = load_dock_config()
+        if pinned:
+            return pinned
+        by_id = {a["id"]: a for a in self.all_apps}
+        return [by_id[i] for i in self._favorites if i in by_id]
+
     def _build_dock(self):
         self._dock_mtime = DOCK_CONFIG_FILE.stat().st_mtime if DOCK_CONFIG_FILE.exists() else None
-        self._pinned_apps = load_dock_config()
+        self._pinned_apps = self._pinned_or_favorites()
         self._window_snapshot = None
         self._sync_windows()
 

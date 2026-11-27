@@ -3,6 +3,14 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.9] - 2026-11-27
+
+### Added
+- Pure-Rust nested Wayland compositor and interactive desktop shell (`desk/`, compiled binary `bin/amice-desk`) built on Smithay 0.7 + direct `wayland-client`/`wayland-egl` host backend (`desk/src/host.rs`), custom rounded-corner GLES rendering, SSD window decorations, Dock, App Grid, search bar, keystroke HUD card, clipboard/primary selection, `wlr-screencopy`, `zwlr_foreign_toplevel_manager_v1`, virtual pointer/keyboard protocols, and GNOME favorites/wallpaper sync.
+
+### Changed
+- Replaced `serde`/`serde_json`, `fontdue`, `image`, `winit`, `smithay-client-toolkit`, `x11rb`, `x11-dl`, `wayland-cursor`, and `xcursor` in `desk/` with project-specific JSON (`desk/src/json.rs`), `ttf-parser` + `tiny-skia` glyph cache, PNG/JPEG decoders + separable triangle resizer, GPU-resident shell textures (`TextureBuffer` / `SolidColorBuffer`), and fd-polled idle wait (`32.65 MB` PSS, `0.13%` idle CPU, `5.3 MB` binary, `123` crates in `desk/Cargo.lock`).
+
 ## [0.3.8] - 2026-11-27
 
 ### Added

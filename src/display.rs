@@ -147,13 +147,23 @@ fn existing_wayland_sockets() -> HashSet<String> {
 }
 
 fn cleanup_nested_sockets() {
-    let Ok(entries) = fs::read_dir(runtime_dir()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if let Some(rest) = name.strip_prefix("wayland-") {
-            if rest.chars().next().is_some_and(|c| c.is_ascii_digit() && c != '0') {
+    if let Ok(entries) = fs::read_dir(runtime_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(rest) = name.strip_prefix("wayland-") {
+                if rest.chars().next().is_some_and(|c| c.is_ascii_digit() && c != '0') {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(runtime_dir().join("amice")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if (name.starts_with("ctl-wayland-") && name.ends_with(".sock"))
+                || (name.starts_with("desk-wayland-") && name.ends_with(".json"))
+                || (name.starts_with("state-wayland-") && name.ends_with(".json"))
+            {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -431,6 +441,18 @@ pub fn display_status_with_windows() -> Value {
     let mut st = status();
     if let Some(obj) = st.as_object_mut() {
         obj.insert("version".to_string(), json!(get_version()));
+        obj.remove("meta");
+        let app_summary = obj.get("apps").and_then(Value::as_array).map(|apps| {
+            let total = apps.len();
+            let tail = (total > 8).then(|| Value::Array(apps[total - 8..].to_vec()));
+            (total, tail)
+        });
+        if let Some((total, tail)) = app_summary {
+            obj.insert("apps_total".to_string(), json!(total));
+            if let Some(recent) = tail {
+                obj.insert("apps".to_string(), recent);
+            }
+        }
         if obj.get("running").and_then(Value::as_bool) == Some(true) {
             let sock = obj.get("socket").and_then(Value::as_str).map(ToString::to_string);
             if let Some(dstate) = crate::client::state(sock.as_deref()) {
@@ -719,10 +741,12 @@ pub fn stop() -> Value {
         return json!({"ok": true, "was_running": false});
     }
 
+    let mut desk_pid = None;
     if let Ok(raw) = fs::read_to_string(&sf) {
         if let Ok(data) = serde_json::from_str::<Value>(&raw) {
             let pid = |v: &Value| v.as_i64().map(|p| p as i32);
-            terminate_pg(pid(&data["pid"]));
+            desk_pid = pid(&data["pid"]);
+            terminate_pg(desk_pid);
             terminate_pid(pid(&data["a11y"]["pid"]));
             terminate_pg(pid(&data["notifier"]["pid"]));
             terminate_pg(pid(&data["keyring"]["pid"]));
@@ -736,6 +760,14 @@ pub fn stop() -> Value {
         }
     }
 
+    if let Some(p) = desk_pid.filter(|&p| p > 0) {
+        for _ in 0..25 {
+            if !is_pid_alive(p) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     cleanup_nested_sockets();
     let _ = fs::remove_file(&sf);
     json!({"ok": true, "stopped": true})

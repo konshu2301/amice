@@ -1,4 +1,4 @@
-# amice v0.4.0
+# amice v0.4.1
 
 **A Universal, Sandbox-Preserving Agent-Desktop Runtime Environment — Single Pure-Rust Binary (`amice`) Combining the Control Plane, MCP Server, and Nested Wayland Compositor.**
 
@@ -67,7 +67,7 @@ Unlike traditional browser-only automation or fragile vision-based screenshot lo
 
 ```
 amice/
-├── VERSION                     # Single source of truth for semantic version (0.4.0)
+├── VERSION                     # Single source of truth for semantic version (0.4.1)
 ├── CHANGELOG.md                # Release notes following Keep a Changelog + SemVer
 ├── README.md                   # Complete architectural guide & documentation
 ├── Cargo.toml                  # Unified Rust binary crate (control plane, MCP server, compositor)
@@ -86,7 +86,7 @@ amice/
 
 ## MCP Tool Reference
 
-The `amice` server exposes 21 self-described MCP tools tuned for reliable agent automation (including compact small-model schemas, alias normalization, launch readiness waits, and recovery hints):
+The `amice` server exposes 22 self-described MCP tools tuned for reliable agent automation (including compact small-model schemas, high-throughput batching, alias normalization, launch readiness waits, and recovery hints):
 
 ### Desktop Lifecycle, Multi-Window & Search
 | Tool | Arguments | Description |
@@ -109,7 +109,7 @@ The `amice` server exposes 21 self-described MCP tools tuned for reliable agent 
 | `display_insta_click` | `name`, `app=""`, `action="click"`, `text=""`, `submit=False`, `nth=0` | Locate element by name, auto-scroll into view, and click/type (returning available elements if missing). |
 | `display_tabs` | `action="list"`, `target_id=""`, `url=""` | Manage browser tabs (`list`, `navigate`, `new`, `switch`, `close`). |
 | `display_scroll` | `dy=10`, `dx=0` | Scroll vertically (`dy`, positive=down) or horizontally (`dx`). |
-| `display_screenshot` | `output_path=""` | Capture display PNG screenshot directly from the compositor to specified path or `storage/logs/`. |
+| `display_screenshot` | `output_path=""`, `crop=None`, `max_width=None`, `inline_image=False` | Capture display PNG screenshot directly from the compositor with optional `crop`, `max_width` downscale, and `inline_image` attachment. |
 
 ### Direct Input Automation
 | Tool | Arguments | Description |
@@ -118,7 +118,8 @@ The `amice` server exposes 21 self-described MCP tools tuned for reliable agent 
 | `display_key` | `combo` | Send key combo (e.g. `'Return'`, `'Escape'`, `'ctrl+a'`, `'BackSpace'`). |
 | `display_click` | `x=None`, `y=None`, `button="left"` | Move and click mouse button at absolute display coordinates. |
 | `display_move` | `x`, `y` | Move pointer smoothly to absolute coordinates `(x, y)` on the display. |
-| `display_batch` | `steps` | Execute sequence of actions (`click`, `move`, `type`, `key`, `wait`, `insta_click`). |
+| `display_drag` | `x1, y1, x2, y2`, `button="left"`, `steps=12` | Press button at `(x1, y1)`, drag smoothly across intermediate steps, and release at `(x2, y2)`. |
+| `display_batch` | `steps`, `fast=False`, `compact=True` | Execute action sequence (`click`, `move`, `drag`, `stroke`, `clicks`, `down`, `up`, `type`, `key`, `wait`, `insta_click`) with optional non-gliding `fast` mode and compact output. |
 | `display_debug` | *none* | Inspect running sockets, debug protocols, and control routes. |
 
 ---

@@ -9,8 +9,13 @@ use crate::atspi_client::{
 };
 use crate::cdp::CdpClient;
 use crate::colors::annotate_elements_and_layout;
-use crate::display::status as display_status;
+use crate::display::{current_socket, status as display_status};
 use crate::wm::{find_window, list_windows_async};
+
+/// The `origin` of a resolved window context (`[0, 0]` when absent).
+fn origin_of(ctx: &Value) -> [i32; 2] {
+    [0, 1].map(|i| ctx["origin"][i].as_i64().unwrap_or(0) as i32)
+}
 
 pub struct UnifiedInspector {
     cdp: Arc<Mutex<Option<CdpClient>>>,
@@ -200,12 +205,7 @@ impl UnifiedInspector {
             .get("effective_app")
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        let origin = ctx
-            .get("origin")
-            .and_then(Value::as_array)
-            .filter(|a| a.len() == 2)
-            .map(|a| [a[0].as_i64().unwrap_or(0) as i32, a[1].as_i64().unwrap_or(0) as i32])
-            .unwrap_or([0, 0]);
+        let origin = origin_of(&ctx);
 
         if win.get("minimized").and_then(Value::as_bool) == Some(true) {
             let title = win
@@ -292,10 +292,7 @@ impl UnifiedInspector {
                 })
                 .filter(|v: &Vec<i32>| v.len() == 4);
 
-            let sock = display_status()
-                .get("socket")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
+            let sock = current_socket();
             let mut layout = annotate_elements_and_layout(
                 &mut items,
                 win_bbox_vec.as_deref(),
@@ -319,12 +316,7 @@ impl UnifiedInspector {
         let id = element.get("id").and_then(Value::as_i64)?;
         let new_center = client.scroll_into_view(id).await?;
         let ctx = self.resolve_window_context(app_name).await;
-        let origin = ctx
-            .get("origin")
-            .and_then(Value::as_array)
-            .filter(|a| a.len() == 2)
-            .map(|a| [a[0].as_i64().unwrap_or(0) as i32, a[1].as_i64().unwrap_or(0) as i32])
-            .unwrap_or([0, 0]);
+        let origin = origin_of(&ctx);
         let shifted = [new_center[0] + origin[0], new_center[1] + origin[1]];
         if let Some(obj) = element.as_object_mut() {
             obj.insert("center".to_string(), json!(shifted));

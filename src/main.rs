@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use crate::client::capture_png_file;
-use crate::display::{display_status_with_windows, run_notify_daemon, start, stop};
+use crate::display::{current_socket, display_status_with_windows, run_notify_daemon, start, stop};
 use crate::inspector::UnifiedInspector;
 use crate::launcher::search_applications;
 use crate::paths::{get_version, logs_dir, project_root};
@@ -208,10 +208,7 @@ async fn run_command(args: Vec<String>) {
                 .get(2)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| logs_dir().join("screenshot.png"));
-            let sock = display_status_with_windows()
-                .get("socket")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
+            let sock = current_socket();
             match capture_png_file(&out, sock.as_deref()) {
                 Ok(sz) => println!("{}", json!({"ok": true, "path": out, "size": sz})),
                 Err(e) => {

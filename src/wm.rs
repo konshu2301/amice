@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
-use crate::display::status as display_status;
+use crate::display::{current_socket, status as display_status};
 
 const VENDOR_TOKENS: &[&str] = &[
     "org", "com", "net", "io", "gnome", "kde", "xfce", "gtk", "app", "desktop", "snap",
@@ -284,14 +284,7 @@ pub async fn window_action_async(
         return snap;
     }
 
-    let sock = wayland_socket
-        .map(ToString::to_string)
-        .or_else(|| {
-            display_status()
-                .get("socket")
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-        });
+    let sock = wayland_socket.map(ToString::to_string).or_else(current_socket);
 
     if act == "minimize_all" || act == "minimize-all" {
         let ctl_res = crate::client::ctl_window("minimize_all", None, None, sock.as_deref());

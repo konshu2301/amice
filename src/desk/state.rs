@@ -10,7 +10,7 @@ use smithay::desktop::{
     PopupKind, PopupManager, Space, Window, WindowSurfaceType,
 };
 use smithay::input::keyboard::{
-    FilterResult, KeyboardTarget, KeysymHandle, ModifiersState, XkbConfig,
+    FilterResult, KeyboardHandle, KeyboardTarget, KeysymHandle, ModifiersState, XkbConfig,
 };
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, GestureHoldBeginEvent, GestureHoldEndEvent,
@@ -71,7 +71,7 @@ use smithay::{
     delegate_seat, delegate_shm, delegate_single_pixel_buffer, delegate_viewporter,
     delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_shell,
 };
-use xkbcommon::xkb::Keysym;
+use xkbcommon::xkb::{self, Keysym};
 
 use crate::desk::apps::{
     desktop_dir_snapshot, launch_app, load_installed_applications, DesktopEntry, HostSync, IconCache,
@@ -1269,18 +1269,7 @@ impl DeskState {
         if state == ButtonState::Pressed && button == 0x110 {
             // If a popup grab is active, forward straight through Seat pointer grab
             if self.seat.get_pointer().is_some_and(|p| p.is_grabbed()) {
-                if let Some(ptr) = self.seat.get_pointer() {
-                    ptr.button(
-                        self,
-                        &ButtonEvent {
-                            button,
-                            state,
-                            serial,
-                            time,
-                        },
-                    );
-                    ptr.frame(self);
-                }
+                self.forward_button(ButtonEvent { button, state, serial, time });
                 return;
             }
 
@@ -1365,16 +1354,13 @@ impl DeskState {
             }
         }
 
+        self.forward_button(ButtonEvent { button, state, serial, time });
+    }
+
+    /// Deliver a button event to whatever the seat's pointer is focused on.
+    fn forward_button(&mut self, event: ButtonEvent) {
         if let Some(ptr) = self.seat.get_pointer() {
-            ptr.button(
-                self,
-                &ButtonEvent {
-                    button,
-                    state,
-                    serial,
-                    time,
-                },
-            );
+            ptr.button(self, &event);
             ptr.frame(self);
         }
     }
@@ -1417,12 +1403,64 @@ impl DeskState {
         }
     }
 
+    fn send_client_keymap(kh: &KeyboardHandle<Self>, cl: &Client, keymap_str: &str) -> bool {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::fd::AsFd;
+        use smithay::reexports::rustix;
+        use smithay::reexports::wayland_server::protocol::wl_keyboard::KeymapFormat as WlKeymapFormat;
+
+        let Ok(fd) = rustix::fs::memfd_create(c"amice-ctl-keymap", rustix::fs::MemfdFlags::CLOEXEC) else {
+            return false;
+        };
+        let mut file = std::fs::File::from(fd);
+        if file.write_all(keymap_str.as_bytes()).is_err() || file.seek(SeekFrom::Start(0)).is_err() {
+            return false;
+        }
+        let size = keymap_str.len() as u32;
+        for kbd in kh.client_keyboards(cl) {
+            kbd.keymap(WlKeymapFormat::XkbV1, file.as_fd(), size);
+            let serial: u32 = SERIAL_COUNTER.next_serial().into();
+            kbd.modifiers(serial, 0, 0, 0, 0);
+        }
+        true
+    }
+
+    fn default_us_keymap_str() -> &'static str {
+        static DEFAULT_KEYMAP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        DEFAULT_KEYMAP.get_or_init(|| {
+            let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+            xkb::Keymap::new_from_names(
+                &ctx,
+                "",
+                "",
+                "us",
+                "",
+                None,
+                xkb::KEYMAP_COMPILE_NO_FLAGS,
+            )
+            .map(|km| km.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1))
+            .unwrap_or_default()
+        })
+    }
+
+    fn focused_keyboard_client(&self, kh: &KeyboardHandle<Self>) -> Option<Client> {
+        kh.current_focus()
+            .and_then(|f| f.wl_surface().map(|s| s.into_owned()))
+            .and_then(|surf| self.dh.get_client(surf.id()).ok())
+    }
+
     pub fn handle_physical_key(&mut self, keycode: Keycode, state: KeyState, time: u32) {
         self.needs_redraw = true;
         let Some(kbd) = self.seat.get_keyboard() else {
             return;
         };
         if self.needs_keymap_restore {
+            if let Some(cl) = self.focused_keyboard_client(&kbd) {
+                let default_km = Self::default_us_keymap_str();
+                if !default_km.is_empty() {
+                    Self::send_client_keymap(&kbd, &cl, default_km);
+                }
+            }
             let _ = kbd.set_xkb_config(self, XkbConfig::default());
             self.needs_keymap_restore = false;
         }
@@ -1490,12 +1528,7 @@ impl DeskState {
     /// or forward directly to the App Grid search bar when no client is focused.
     pub fn inject_unicode_chars(&mut self, chars: &[char], mut time: u32) -> u32 {
         use std::collections::HashMap;
-        use std::io::{Seek, SeekFrom, Write};
-        use std::os::fd::AsFd;
-        use smithay::reexports::rustix;
-        use smithay::reexports::wayland_server::protocol::wl_keyboard::{
-            KeyState as WlKeyState, KeymapFormat as WlKeymapFormat,
-        };
+        use smithay::reexports::wayland_server::protocol::wl_keyboard::KeyState as WlKeyState;
 
         self.needs_redraw = true;
         if chars.is_empty() {
@@ -1504,9 +1537,7 @@ impl DeskState {
         let kbd_handle = self.seat.get_keyboard();
         let client = kbd_handle
             .as_ref()
-            .and_then(|kh| kh.current_focus())
-            .and_then(|f| f.wl_surface().map(|s| s.into_owned()))
-            .and_then(|surf| self.dh.get_client(surf.id()).ok());
+            .and_then(|kh| self.focused_keyboard_client(kh));
 
         let (Some(kh), Some(cl)) = (kbd_handle, client) else {
             for &ch in chars {
@@ -1542,18 +1573,8 @@ impl DeskState {
              xkb_symbols \"(unnamed)\" {{\n{sym_defs}}};\n\
              }};\n"
         );
-        let Ok(fd) = rustix::fs::memfd_create(c"amice-ctl-keymap", rustix::fs::MemfdFlags::CLOEXEC) else {
+        if !Self::send_client_keymap(&kh, &cl, &keymap) {
             return time;
-        };
-        let mut file = std::fs::File::from(fd);
-        if file.write_all(keymap.as_bytes()).is_err() || file.seek(SeekFrom::Start(0)).is_err() {
-            return time;
-        }
-        let size = keymap.len() as u32;
-        for kbd in kh.client_keyboards(&cl) {
-            kbd.keymap(WlKeymapFormat::XkbV1, file.as_fd(), size);
-            let serial: u32 = SERIAL_COUNTER.next_serial().into();
-            kbd.modifiers(serial, 0, 0, 0, 0);
         }
         for &ch in chars {
             if let Some(&evdev) = map.get(&ch) {
@@ -1949,51 +1970,38 @@ impl DeskState {
     }
 }
 
-impl XdgDecorationHandler for DeskState {
-    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+impl DeskState {
+    /// Tell a window which side draws its decorations.
+    fn set_decoration(&mut self, toplevel: &ToplevelSurface, mode: zxdg_toplevel_decoration_v1::Mode) {
         toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            state.decoration_mode = Some(mode);
         });
         toplevel.send_configure();
         if let Some(mw) = self
             .windows
             .iter_mut()
-            .find(|m| m.window.toplevel().is_some_and(|tl| tl == &toplevel))
+            .find(|m| m.window.toplevel().is_some_and(|tl| tl == toplevel))
         {
-            mw.has_ssd = true;
+            mw.has_ssd = mode == zxdg_toplevel_decoration_v1::Mode::ServerSide;
         }
+    }
+}
+
+impl XdgDecorationHandler for DeskState {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        self.set_decoration(&toplevel, zxdg_toplevel_decoration_v1::Mode::ServerSide);
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: zxdg_toplevel_decoration_v1::Mode) {
         let chosen = match mode {
-            zxdg_toplevel_decoration_v1::Mode::ClientSide => zxdg_toplevel_decoration_v1::Mode::ClientSide,
+            zxdg_toplevel_decoration_v1::Mode::ClientSide => mode,
             _ => zxdg_toplevel_decoration_v1::Mode::ServerSide,
         };
-        toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(chosen);
-        });
-        toplevel.send_configure();
-        if let Some(mw) = self
-            .windows
-            .iter_mut()
-            .find(|m| m.window.toplevel().is_some_and(|tl| tl == &toplevel))
-        {
-            mw.has_ssd = chosen == zxdg_toplevel_decoration_v1::Mode::ServerSide;
-        }
+        self.set_decoration(&toplevel, chosen);
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-        });
-        toplevel.send_configure();
-        if let Some(mw) = self
-            .windows
-            .iter_mut()
-            .find(|m| m.window.toplevel().is_some_and(|tl| tl == &toplevel))
-        {
-            mw.has_ssd = true;
-        }
+        self.set_decoration(&toplevel, zxdg_toplevel_decoration_v1::Mode::ServerSide);
     }
 }
 

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -48,6 +48,71 @@ fn terminate_pg(pid: Option<i32>) {
             }
         }
     }
+}
+
+/// Configure a child to run in its own session with no input.
+fn detached(cmd: &mut Command) -> &mut Command {
+    cmd.stdin(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            nix::unistd::setsid().map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
+            Ok(())
+        })
+    }
+}
+
+/// Spawn a silent background helper and check that it survives its first moments.
+fn spawn_helper(cmd: &mut Command, name: &str, settle_ms: u64) -> Result<u32, String> {
+    let mut child = detached(cmd)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{name} spawn failed: {e}"))?;
+    std::thread::sleep(Duration::from_millis(settle_ms));
+    match child.try_wait() {
+        Ok(Some(st)) => Err(format!("{name} exited with {st}")),
+        _ => Ok(child.id()),
+    }
+}
+
+/// Helpers started for a new desktop; stopped again unless the whole start succeeds.
+/// Each entry is `(pid, signal_whole_process_group)`.
+#[derive(Default)]
+struct Pending(Vec<(Option<i32>, bool)>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        for &(pid, group) in self.0.iter().rev() {
+            if group { terminate_pg(pid) } else { terminate_pid(pid) }
+        }
+    }
+}
+
+/// Stdout and stderr handles appending to one log file.
+fn append_log(path: &std::path::Path) -> std::io::Result<(File, File)> {
+    let out = OpenOptions::new().create(true).append(true).open(path)?;
+    let err = out.try_clone()?;
+    Ok((out, err))
+}
+
+/// Environment for anything running inside the private desktop.
+fn session_env(
+    prepared: &HashMap<String, String>,
+    host_bus: &str,
+    private_bus: Option<&str>,
+    private_a11y: Option<&str>,
+) -> HashMap<String, String> {
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    env.extend(prepared.clone());
+    env.insert("AMICE_HOST_DBUS_ADDRESS".to_string(), host_bus.to_string());
+    if let Some(bus) = private_bus {
+        env.insert("AMICE_PRIVATE_DBUS_ADDRESS".to_string(), bus.to_string());
+    }
+    if let Some(a11y) = private_a11y {
+        env.insert("AMICE_PRIVATE_A11Y_ADDRESS".to_string(), a11y.to_string());
+    }
+    env.remove("DISPLAY");
+    env
 }
 
 fn host_wayland() -> String {
@@ -116,7 +181,7 @@ fn start_keyring(bus_address: &str) -> Result<Value, String> {
     let xdg_data_home = kdir.parent().unwrap_or(&kdir);
     let ctrl_dir = kdir.join("control");
 
-    let mut child = unsafe {
+    let pid = spawn_helper(
         Command::new("gnome-keyring-daemon")
             .args([
                 "--foreground",
@@ -124,63 +189,31 @@ fn start_keyring(bus_address: &str) -> Result<Value, String> {
                 &format!("--control-directory={}", ctrl_dir.display()),
             ])
             .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
-            .env("XDG_DATA_HOME", xdg_data_home)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .pre_exec(|| {
-                nix::unistd::setsid().map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
-                Ok(())
-            })
-            .spawn()
-            .map_err(|e| format!("gnome-keyring-daemon spawn failed: {e}"))?
-    };
-
-    std::thread::sleep(Duration::from_millis(300));
-    if let Ok(Some(st)) = child.try_wait() {
-        return Err(format!("gnome-keyring-daemon exited with {st}"));
-    }
+            .env("XDG_DATA_HOME", xdg_data_home),
+        "gnome-keyring-daemon",
+        300,
+    )?;
 
     Ok(json!({
-        "pid": child.id(),
+        "pid": pid,
         "dir": kdir.to_string_lossy().to_string(),
         "bus": bus_address,
     }))
 }
 
 fn start_notifier(bus_address: &str, log_path: &std::path::Path) -> Result<Value, String> {
-    let local_bin = project_root().join("bin").join("amice");
-    let exe = if local_bin.is_file() {
-        local_bin
-    } else {
-        std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?
-    };
-    let mut child = unsafe {
-        Command::new(exe)
-            .args([
-                "notify",
-                bus_address,
-                &log_path.to_string_lossy(),
-            ])
-            .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .pre_exec(|| {
-                nix::unistd::setsid().map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
-                Ok(())
-            })
-            .spawn()
-            .map_err(|e| format!("amice notify spawn failed: {e}"))?
-    };
-
-    std::thread::sleep(Duration::from_millis(250));
-    if let Ok(Some(st)) = child.try_wait() {
-        return Err(format!("amice notify exited with {st}"));
-    }
+    let pid = spawn_helper(
+        Command::new(amice_binary())
+            .arg("notify")
+            .arg(bus_address)
+            .arg(log_path)
+            .env("DBUS_SESSION_BUS_ADDRESS", bus_address),
+        "amice notify",
+        250,
+    )?;
 
     Ok(json!({
-        "pid": child.id(),
+        "pid": pid,
         "log": log_path.to_string_lossy().to_string(),
         "bus": bus_address,
     }))
@@ -193,19 +226,14 @@ fn start_display_a11y(bus_address: &str) -> Value {
         return json!({"pid": Value::Null, "address": Value::Null});
     }
 
-    let Ok(child) = (unsafe {
+    let Ok(child) = detached(
         Command::new(&a11y_bin)
             .arg("--launch-immediately")
-            .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .pre_exec(|| {
-                nix::unistd::setsid().map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
-                Ok(())
-            })
-            .spawn()
-    }) else {
+            .env("DBUS_SESSION_BUS_ADDRESS", bus_address),
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn() else {
         return json!({"pid": Value::Null, "address": Value::Null});
     };
 
@@ -343,15 +371,17 @@ pub fn status() -> Value {
     json!({"ok": true, "running": false})
 }
 
+/// The Wayland socket of the recorded desktop, if any.
+pub fn current_socket() -> Option<String> {
+    status()["socket"].as_str().map(ToString::to_string)
+}
+
 pub fn display_status_with_windows() -> Value {
     let mut st = status();
     if let Some(obj) = st.as_object_mut() {
         obj.insert("version".to_string(), json!(get_version()));
         if obj.get("running").and_then(Value::as_bool) == Some(true) {
-            let sock = obj
-                .get("socket")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
+            let sock = obj.get("socket").and_then(Value::as_str).map(ToString::to_string);
             if let Some(dstate) = crate::client::state(sock.as_deref()) {
                 if let Some(ac) = dstate.get("agent_control") {
                     obj.insert("agent_control".to_string(), ac.clone());
@@ -434,32 +464,28 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>) -> Value {
     };
 
     let existing_socks = existing_wayland_sockets();
+    let mut pending = Pending::default();
     let (bus_addr, bus_pid) = match start_display_bus() {
         Ok(b) => b,
         Err(e) => return json!({"ok": false, "error": e}),
     };
+    pending.0.push((Some(bus_pid), false));
+    let pid_of = |info: &Value| info["pid"].as_i64().map(|p| p as i32);
 
     let keyring_info = match start_keyring(&bus_addr) {
         Ok(k) => k,
-        Err(e) => {
-            terminate_pid(Some(bus_pid));
-            return json!({"ok": false, "error": e});
-        }
+        Err(e) => return json!({"ok": false, "error": e}),
     };
-    let keyring_pid = keyring_info.get("pid").and_then(Value::as_i64).map(|p| p as i32);
+    pending.0.push((pid_of(&keyring_info), true));
 
     let notify_info = match start_notifier(&bus_addr, &logs_dir().join("notifications.jsonl")) {
         Ok(n) => n,
-        Err(e) => {
-            terminate_pg(keyring_pid);
-            terminate_pid(Some(bus_pid));
-            return json!({"ok": false, "error": e});
-        }
+        Err(e) => return json!({"ok": false, "error": e}),
     };
-    let notify_pid = notify_info.get("pid").and_then(Value::as_i64).map(|p| p as i32);
+    pending.0.push((pid_of(&notify_info), true));
 
     let a11y_info = start_display_a11y(&bus_addr);
-    let a11y_pid = a11y_info.get("pid").and_then(Value::as_i64).map(|p| p as i32);
+    pending.0.push((pid_of(&a11y_info), false));
     let a11y_addr = a11y_info.get("address").and_then(Value::as_str);
 
     let host_bus = resolve_host_dbus_address(None);
@@ -472,26 +498,13 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>) -> Value {
         a11y_addr,
     ) {
         Ok(p) => p,
-        Err(e) => {
-            terminate_pid(a11y_pid);
-            terminate_pg(notify_pid);
-            terminate_pg(keyring_pid);
-            terminate_pid(Some(bus_pid));
-            return json!({"ok": false, "error": e});
-        }
+        Err(e) => return json!({"ok": false, "error": e}),
     };
 
     let hw = host_wayland();
     let comp_name = "amice-desk";
-    let mut comp_env: HashMap<String, String> = std::env::vars().collect();
-    comp_env.extend(prepared.env.clone());
+    let mut comp_env = session_env(&prepared.env, &host_bus, Some(&bus_addr), a11y_addr);
     comp_env.insert("WAYLAND_DISPLAY".to_string(), hw.clone());
-    comp_env.insert("AMICE_HOST_DBUS_ADDRESS".to_string(), host_bus);
-    comp_env.insert("AMICE_PRIVATE_DBUS_ADDRESS".to_string(), bus_addr.clone());
-    if let Some(aa) = a11y_addr {
-        comp_env.insert("AMICE_PRIVATE_A11Y_ADDRESS".to_string(), aa.to_string());
-    }
-    comp_env.remove("DISPLAY");
     comp_env.insert(
         "AMICE_ROOT".to_string(),
         project_root().to_string_lossy().to_string(),
@@ -504,47 +517,30 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>) -> Value {
     }
     let log_path = logs_dir().join("amice-desk.out");
 
-    let log_out = match OpenOptions::new().create(true).append(true).open(&log_path) {
-        Ok(f) => f,
+    let (log_out, log_err) = match append_log(&log_path) {
+        Ok(files) => files,
         Err(e) => return json!({"ok": false, "error": format!("log open failed: {e}")}),
     };
-    let log_err = log_out.try_clone().unwrap_or_else(|_| {
-        OpenOptions::new().create(true).append(true).open(&log_path).unwrap()
-    });
 
-    let mut child: Child = match unsafe {
+    let mut child: Child = match detached(
         Command::new(&comp_cmd[0])
             .args(&comp_cmd[1..])
             .current_dir(project_root())
             .env_clear()
-            .envs(&comp_env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_out))
-            .stderr(Stdio::from(log_err))
-            .pre_exec(|| {
-                nix::unistd::setsid().map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
-                Ok(())
-            })
-            .spawn()
-    } {
+            .envs(&comp_env),
+    )
+    .stdout(Stdio::from(log_out))
+    .stderr(Stdio::from(log_err))
+    .spawn()
+    {
         Ok(c) => c,
-        Err(e) => {
-            terminate_pid(a11y_pid);
-            terminate_pg(notify_pid);
-            terminate_pg(keyring_pid);
-            terminate_pid(Some(bus_pid));
-            return json!({"ok": false, "error": format!("{comp_name} spawn failed: {e}")});
-        }
+        Err(e) => return json!({"ok": false, "error": format!("{comp_name} spawn failed: {e}")}),
     };
 
     let mut assigned_socket: Option<String> = None;
     for _ in 0..50 {
         std::thread::sleep(Duration::from_millis(100));
         if let Ok(Some(st)) = child.try_wait() {
-            terminate_pg(notify_pid);
-            terminate_pg(keyring_pid);
-            terminate_pid(a11y_pid);
-            terminate_pid(Some(bus_pid));
             return json!({"ok": false, "error": format!("{comp_name} exited immediately with {st}")});
         }
         let now_socks = existing_wayland_sockets();
@@ -562,13 +558,10 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>) -> Value {
 
     let Some(sock) = assigned_socket else {
         let _ = child.kill();
-        terminate_pg(notify_pid);
-        terminate_pg(keyring_pid);
-        terminate_pid(a11y_pid);
-        terminate_pid(Some(bus_pid));
         return json!({"ok": false, "error": format!("Could not detect active Wayland socket for {comp_name}")});
     };
 
+    pending.0.clear();
     update_bus_activation_env(&bus_addr, &sock, a11y_addr);
 
     let comp_pid = child.id();
@@ -628,40 +621,22 @@ pub fn launch_app(command: &str) -> Value {
         Err(e) => return json!({"ok": false, "error": e}),
     };
 
-    let mut proc_env: HashMap<String, String> = std::env::vars().collect();
-    proc_env.extend(prepared.env.clone());
-    proc_env.insert("AMICE_HOST_DBUS_ADDRESS".to_string(), host_bus);
-    if let Some(pb) = private_bus {
-        proc_env.insert("AMICE_PRIVATE_DBUS_ADDRESS".to_string(), pb.to_string());
-    }
-    if let Some(pa) = private_a11y {
-        proc_env.insert("AMICE_PRIVATE_A11Y_ADDRESS".to_string(), pa.to_string());
-    }
-    proc_env.remove("DISPLAY");
+    let proc_env = session_env(&prepared.env, &host_bus, private_bus, private_a11y);
 
     let _ = fs::create_dir_all(logs_dir());
-    let log_file = logs_dir().join("apps.out");
-    let Ok(out_f) = OpenOptions::new().create(true).append(true).open(&log_file) else {
+    let Ok((out_f, err_f)) = append_log(&logs_dir().join("apps.out")) else {
         return json!({"ok": false, "error": "Failed opening storage/logs/apps.out"});
     };
-    let err_f = out_f.try_clone().unwrap_or_else(|_| {
-        OpenOptions::new().create(true).append(true).open(&log_file).unwrap()
-    });
 
-    let child = unsafe {
+    let child = detached(
         Command::new(&prepared.argv[0])
             .args(&prepared.argv[1..])
             .env_clear()
-            .envs(&proc_env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(out_f))
-            .stderr(Stdio::from(err_f))
-            .pre_exec(|| {
-                nix::unistd::setsid().map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
-                Ok(())
-            })
-            .spawn()
-    };
+            .envs(&proc_env),
+    )
+    .stdout(Stdio::from(out_f))
+    .stderr(Stdio::from(err_f))
+    .spawn();
 
     let child = match child {
         Ok(c) => c,
@@ -689,17 +664,12 @@ pub fn stop() -> Value {
 
     if let Ok(raw) = fs::read_to_string(&sf) {
         if let Ok(data) = serde_json::from_str::<Value>(&raw) {
-            let comp_pid = data.get("pid").and_then(Value::as_i64).map(|v| v as i32);
-            let bus_pid = data.get("bus").and_then(|b| b.get("pid")).and_then(Value::as_i64).map(|v| v as i32);
-            let a11y_pid = data.get("a11y").and_then(|a| a.get("pid")).and_then(Value::as_i64).map(|v| v as i32);
-            let keyring_pid = data.get("keyring").and_then(|k| k.get("pid")).and_then(Value::as_i64).map(|v| v as i32);
-            let notifier_pid = data.get("notifier").and_then(|n| n.get("pid")).and_then(Value::as_i64).map(|v| v as i32);
-
-            terminate_pg(comp_pid);
-            terminate_pid(a11y_pid);
-            terminate_pg(notifier_pid);
-            terminate_pg(keyring_pid);
-            terminate_pid(bus_pid);
+            let pid = |v: &Value| v.as_i64().map(|p| p as i32);
+            terminate_pg(pid(&data["pid"]));
+            terminate_pid(pid(&data["a11y"]["pid"]));
+            terminate_pg(pid(&data["notifier"]["pid"]));
+            terminate_pg(pid(&data["keyring"]["pid"]));
+            terminate_pid(pid(&data["bus"]["pid"]));
         }
     }
 

@@ -3,6 +3,23 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-11-29
+
+### Added
+- **Pointer Drag & Multi-Point Strokes (`src/desk/ctl.rs`, `src/client.rs`, `src/mcp_server.rs`)**: Added compositor `button_down` (`down`) / `button_up` (`up`) IPC ops, client `pointer_drag` / `pointer_stroke` / `pointer_button` / `pointer_move_with` / `pointer_click_with` helpers, and the `display_drag` MCP tool (`22` tools total).
+- **High-Throughput & Compact Batching (`display_batch`)**: Added `drag`, `stroke` (with `points`, `close`, `steps`), `clicks` (multi-point stamps), `down`, and `up` actions, plus `fast=true` (skips glide animation with `10ms` inter-step pacing) and `compact=true` (returns compact `{ok, total, succeeded}` summaries with failures only on error).
+- **Cropped/Scaled & Optional Inline Screenshots (`display_screenshot`)**: Added compositor-side RGBA `crop` and `max_width` downscaling (`prepare_png_rgba`), plus optional `inline_image=true` MCP PNG attachment.
+- **Empty-Element Recovery Hints (`display_elements`)**: Added actionable recovery hints when `display_elements` returns `0` matches (distinguishing active `query`/`role` filters from windows exposing no AT-SPI nodes).
+
+### Changed
+- **Bounded Status Payload (`src/display.rs`)**: Stripped the duplicate `meta` array from `display_status_with_windows` and capped `apps` to the last `8` entries alongside `apps_total`.
+- **Updated MCP Instructions**: Documented `display_drag`, fast/compact `display_batch` strokes/clicks, and `crop`/`max_width`/`inline_image` screenshot usage in `AMICE_INSTRUCTIONS`.
+
+### Fixed
+- **Private AT-SPI Bus Isolation (`src/display.rs`, `src/launcher.rs`, `src/atspi_client.rs`)**: Provisioned a per-desktop accessibility runtime directory (`a11y-<pid>` with custom `bus.conf` and `org.a11y.Bus.service`), removed host `AT_SPI_BUS_ADDRESS` fallbacks so host apps never leak into `amice`, added `text box`/`switch`/`terminal` roles, and matched accessibility apps by PID lineage (`pids_related`).
+- **CDP & Compositor Surface Coordinate Alignment (`src/desk/state.rs`, `src/cdp.rs`, `src/inspector.rs`)**: Exported window `pid` and `surface_origin` in `desk-<socket>.json` and mapped CDP coordinates via `viewport_metrics` (`devicePixelRatio`, `innerWidth`, `innerHeight`) and `page_origin` / `css_to_screen`.
+- **Clean Stop & Stale State Purge (`src/display.rs`)**: Polled `desk_pid` exit on `display_stop` and cleaned up `desk-wayland-*.json`, `ctl-wayland-*.sock`, `state-wayland-*.json`, and temporary `a11y-*` directories so subsequent launches never read stale compositor state.
+
 ## [0.4.0] - 2026-11-28
 
 ### Added

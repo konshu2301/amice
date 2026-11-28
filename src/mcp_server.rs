@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::fs;
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,36 +22,33 @@ use crate::display::{
     status as display_status, stop as display_stop_inner,
 };
 use crate::inspector::UnifiedInspector;
-use crate::launcher::{get_installed_applications, search_applications, DesktopEntry};
+use crate::launcher::{DesktopEntry, get_installed_applications, search_applications};
 use crate::paths::{dock_config_file, get_version, logs_dir};
 use crate::wm::{list_windows_async, window_action_async};
 
-const AMICE_INSTRUCTIONS: &str = r#"amice provides an isolated nested Wayland display session (amice-desk) for the agent.
-Apps launched inside the display run in a dedicated sandbox with an isolated GNOME Keyring,
-private D-Bus session, and separate profiles stored under <project_root>/storage/.
+const AMICE_INSTRUCTIONS: &str = r#"amice controls a nested Wayland desktop (amice-desk) with sandboxed apps, AT-SPI UI inspection, and browser CDP.
 
-Agent Workflow:
-1. Acquire control when automating continuously (optional — input/control tools also auto-acquire): display_control(action="take")
-2. Search / discover installed applications: display_search(query="browser")
-3. Launch target app: display_launch("<app_name>") or display_search(query="...", launch_first=True)
-4. Check display & window states: display_status(), display_windows()
-5. Manage multiple windows: display_window(action="minimize|unminimize|maximize|unmaximize|restore|fullscreen|focus|close|minimize_all", window="...")
-6. Inspect UI elements (active foreground window by default, includes colors & layout): display_elements(query="...")
-7. Interact semantically: display_insta_click(name="...", text="...")
-8. Direct input if needed: display_click(x, y), display_type("..."), display_key("...")
-9. Release control back to the user when finished: display_control(action="release")"#;
+Core Rules:
+1. Launch apps cleanly: display_launch(command="calculator") or display_search(query="browser", launch_first=true). It starts the display automatically and waits for the window.
+2. Always inspect before clicking: display_elements(query="...", role="button") returns names and exact [x, y] centers.
+3. Click by name first: display_insta_click(name="Submit", action="click") or set text with action="set_text", text="...", submit=true.
+4. For browsers, prefer CDP tabs: display_tabs(action="navigate", url="https://..."), "list", "new", "switch", "close".
+5. Manage windows: display_windows(), display_window(action="focus|minimize|unminimize|maximize|close|minimize_all", window="...").
+6. Finish cleanly: display_control(action="release") returns control to the user.
+
+Direct input (display_click, display_type, display_key) auto-acquires agent control and works with ASCII, Unicode, and shortcuts like 'Return' or 'ctrl+c'."#;
 
 fn default_true() -> bool {
     true
 }
-fn default_limit_20() -> usize {
-    20
+fn default_limit_15() -> usize {
+    15
 }
-fn default_limit_50() -> usize {
-    50
+fn default_limit_25() -> usize {
+    25
 }
-fn default_limit_60() -> usize {
-    60
+fn default_limit_30() -> usize {
+    30
 }
 fn default_dock_action() -> String {
     "list".to_string()
@@ -73,173 +72,384 @@ fn default_control_action() -> String {
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayControlArgs {
     #[serde(default = "default_control_action")]
-    #[schemars(description = "Agent control action: 'take' (lock display & show control gradient), 'release' (hide gradient & restore user input), or 'status'.")]
+    #[schemars(
+        description = "Control action: 'take' (lock display & show control gradient), 'release' (hide gradient & restore user input), or 'status'."
+    )]
     pub action: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayWindowArgs {
-    #[schemars(description = "Window action: minimize, unminimize, maximize, unmaximize, restore, fullscreen, unfullscreen, focus, activate, close, minimize_all, toggle_minimize, toggle_maximize")]
+    #[schemars(
+        description = "Window action: 'focus', 'minimize', 'unminimize', 'maximize', 'unmaximize', 'restore', 'fullscreen', 'unfullscreen', 'close', 'minimize_all', 'toggle_minimize', or 'toggle_maximize'."
+    )]
     pub action: String,
     #[serde(default)]
+    #[schemars(
+        description = "Target window title or app substring (e.g. 'Calculator', 'Chromium'). Empty targets the active window."
+    )]
     pub window: String,
     #[serde(default)]
+    #[schemars(
+        description = "Exact numeric window id from display_windows (optional; overrides 'window' if set)."
+    )]
     pub window_id: Option<i64>,
     #[serde(default)]
+    #[schemars(description = "Optional app name/app_id filter when 'window' is omitted.")]
     pub app: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplaySearchArgs {
     #[serde(default)]
+    #[schemars(
+        description = "Search text matched against app name, command, category, or description (e.g. 'browser', 'calc', 'editor'). Empty lists apps."
+    )]
     pub query: String,
     #[serde(default)]
+    #[schemars(
+        description = "Optional category filter: 'Development', 'Internet', 'Office', 'Graphics', 'Media', 'System', or 'Utilities'."
+    )]
     pub category: String,
-    #[serde(default = "default_limit_20")]
+    #[serde(default = "default_limit_15")]
+    #[schemars(description = "Maximum matching applications to return (default 15).")]
     pub limit: usize,
     #[serde(default)]
+    #[schemars(description = "If true, immediately launch the top matching application.")]
     pub launch_first: bool,
     #[serde(default)]
+    #[schemars(description = "If true, reload desktop catalog before searching.")]
     pub refresh: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayStartArgs {
     #[serde(default)]
+    #[schemars(
+        description = "Optional app/command to launch on start. Leave empty for the default Desktop Shell."
+    )]
     pub command: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayLaunchArgs {
+    #[schemars(
+        description = "Application name, desktop ID, or executable (e.g. 'Calculator', 'chromium', 'gnome-text-editor'). Starts the display if stopped and waits for the window."
+    )]
     pub command: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayDockArgs {
     #[serde(default = "default_dock_action")]
+    #[schemars(description = "Dock action: 'list' (default), 'launch', 'add', or 'remove'.")]
     pub action: String,
     #[serde(default)]
+    #[schemars(description = "App name/ID to launch when action='launch'.")]
     pub launch: String,
     #[serde(default)]
+    #[schemars(description = "App name/ID to pin when action='add'.")]
     pub add: String,
     #[serde(default)]
+    #[schemars(description = "App name/ID to unpin when action='remove'.")]
     pub remove: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayApplistArgs {
     #[serde(default)]
+    #[schemars(
+        description = "Optional category filter: 'Development', 'Internet', 'Office', 'Graphics', 'Media', 'System', or 'Utilities'."
+    )]
     pub category: String,
     #[serde(default)]
+    #[schemars(description = "Optional search filter inside the grid list.")]
     pub query: String,
-    #[serde(default = "default_limit_50")]
+    #[serde(default = "default_limit_25")]
+    #[schemars(description = "Maximum entries to return (default 25).")]
     pub limit: usize,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayElementsArgs {
     #[serde(default)]
+    #[schemars(
+        description = "Target app or window name (e.g. 'chromium', 'calc'). Empty inspects the foreground window, or the desktop shell if no window is open."
+    )]
     pub app: String,
     #[serde(default)]
+    #[schemars(
+        description = "Case-insensitive substring to filter UI elements by label/name (e.g. 'Submit', 'Search')."
+    )]
     pub query: String,
-    #[serde(default = "default_limit_60")]
-    pub limit: usize,
     #[serde(default)]
+    #[schemars(
+        description = "Optional role/tag filter (e.g. 'button', 'text', 'link', 'entry', 'menu item')."
+    )]
+    pub role: String,
+    #[serde(default = "default_limit_30")]
+    #[schemars(description = "Maximum elements to return (default 30).")]
+    pub limit: usize,
+    #[serde(default = "default_true")]
+    #[schemars(
+        description = "Return only on-screen visible elements (default true). Set false to include off-screen scrollable items."
+    )]
     pub in_viewport_only: bool,
     #[serde(default = "default_true")]
+    #[schemars(
+        description = "Include hex colors and layout palette (default true). Set false for smaller, faster geometry-only output."
+    )]
     pub include_colors: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayInstaClickArgs {
     #[serde(default)]
+    #[schemars(description = "Target app/window name (empty = active foreground window).")]
     pub app: String,
-    #[serde(default)]
+    #[schemars(
+        description = "Visible label, text, or accessible name of the element to target (e.g. 'Clear', 'Search', 'Sign in')."
+    )]
     pub name: String,
     #[serde(default = "default_click_action")]
+    #[schemars(
+        description = "Interaction: 'click' (default), 'double_click', 'set_text' (click, clear field, type text), or 'type' (click, append text)."
+    )]
     pub action: String,
     #[serde(default)]
+    #[schemars(description = "Text to enter when action is 'set_text' or 'type'.")]
     pub text: String,
     #[serde(default)]
+    #[schemars(description = "Set true to press Return right after typing ('set_text' or 'type').")]
+    pub submit: bool,
+    #[serde(default)]
+    #[schemars(description = "0-based match index if multiple elements share the same name (default 0).")]
     pub nth: usize,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayScrollArgs {
     #[serde(default = "default_dy_10")]
+    #[schemars(description = "Vertical scroll steps: positive scrolls DOWN, negative scrolls UP (default 10).")]
     pub dy: i32,
     #[serde(default)]
+    #[schemars(description = "Horizontal scroll steps: positive scrolls RIGHT, negative scrolls LEFT (default 0).")]
     pub dx: i32,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayScreenshotArgs {
     #[serde(default)]
+    #[schemars(description = "Optional output PNG path (defaults to storage/logs/screenshot.png).")]
     pub output_path: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayTabsArgs {
     #[serde(default = "default_tab_action")]
+    #[schemars(description = "Tab action: 'list' (default), 'navigate', 'new', 'switch', or 'close'.")]
     pub action: String,
     #[serde(default)]
+    #[schemars(description = "Tab target_id from action='list' or 'new' (used for 'switch' and 'close').")]
     pub target_id: String,
     #[serde(default)]
+    #[schemars(description = "URL for 'navigate' or 'new' (e.g. 'https://example.com').")]
     pub url: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayTypeArgs {
+    #[schemars(description = "Text to type into the currently focused control (supports ASCII and Unicode).")]
     pub text: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayKeyArgs {
+    #[schemars(
+        description = "Key name or shortcut, e.g. 'Return', 'Escape', 'Tab', 'BackSpace', 'Up', 'Down', 'ctrl+c', 'ctrl+v', 'ctrl+a', 'ctrl+l', 'alt+F4'."
+    )]
     pub combo: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayClickArgs {
     #[serde(default)]
+    #[schemars(description = "X pixel coordinate (0..width). Omit to click current pointer location.")]
     pub x: Option<i32>,
     #[serde(default)]
+    #[schemars(description = "Y pixel coordinate (0..height). Omit to click current pointer location.")]
     pub y: Option<i32>,
     #[serde(default = "default_button_left")]
+    #[schemars(description = "Mouse button: 'left' (default), 'right', or 'middle'.")]
     pub button: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayMoveArgs {
+    #[schemars(description = "Target X pixel coordinate (0..width).")]
     pub x: i32,
+    #[schemars(description = "Target Y pixel coordinate (0..height).")]
     pub y: i32,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct BatchStep {
+    #[schemars(description = "Step action: 'click', 'move', 'type', 'key', 'wait', or 'insta_click'.")]
     pub action: String,
     #[serde(default)]
+    #[schemars(description = "X coordinate for 'click' or 'move'.")]
     pub x: Option<i32>,
     #[serde(default)]
+    #[schemars(description = "Y coordinate for 'click' or 'move'.")]
     pub y: Option<i32>,
     #[serde(default)]
+    #[schemars(description = "Button for 'click': 'left', 'right', or 'middle'.")]
     pub button: Option<String>,
     #[serde(default)]
+    #[schemars(description = "Text for 'type' or 'insta_click'.")]
     pub text: Option<String>,
     #[serde(default)]
+    #[schemars(description = "Key or combo for 'key' (e.g. 'Return', 'ctrl+l').")]
     pub combo: Option<String>,
     #[serde(default)]
+    #[schemars(description = "Sleep seconds for 'wait' (default 0.2).")]
     pub duration: Option<f64>,
     #[serde(default)]
+    #[schemars(description = "Target app for 'insta_click'.")]
     pub app: Option<String>,
     #[serde(default)]
+    #[schemars(description = "Target element name for 'insta_click'.")]
     pub name: Option<String>,
     #[serde(default)]
+    #[schemars(description = "Sub-action for 'insta_click': 'click', 'double_click', 'set_text', 'type'.")]
     pub click_action: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct DisplayBatchArgs {
+    #[schemars(description = "Ordered list of sequential automation steps.")]
     pub steps: Vec<BatchStep>,
+}
+
+fn normalize_control_action(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "take" | "lock" | "acquire" | "on" | "start" | "engage" => "take",
+        "release" | "unlock" | "done" | "off" | "user" | "stop" => "release",
+        "" | "status" | "get" | "check" => "status",
+        _ => "invalid",
+    }
+}
+
+fn normalize_window_action(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "activate" | "switch" | "raise" => "focus".to_string(),
+        "hide" | "min" | "iconify" => "minimize".to_string(),
+        "show" | "unmin" => "unminimize".to_string(),
+        "max" => "maximize".to_string(),
+        "unmax" => "unmaximize".to_string(),
+        "min_all" | "show_desktop" => "minimize_all".to_string(),
+        "quit" | "exit" | "kill" => "close".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn normalize_tab_action(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "list" | "get" | "tabs" => "list".to_string(),
+        "new" | "open" | "create" | "add" | "new_tab" => "new".to_string(),
+        "navigate" | "goto" | "visit" | "load" | "open_url" | "go" => "navigate".to_string(),
+        "switch" | "select" | "activate" | "focus" => "switch".to_string(),
+        "close" | "remove" | "kill" | "delete" => "close".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn normalize_url(raw: &str) -> String {
+    let u = raw.trim();
+    if u.is_empty() {
+        return "about:blank".to_string();
+    }
+    if u.contains("://")
+        || u.starts_with("about:")
+        || u.starts_with("chrome:")
+        || u.starts_with("data:")
+        || u.starts_with("file:")
+    {
+        u.to_string()
+    } else {
+        format!("https://{u}")
+    }
+}
+
+fn normalize_click_action(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "" | "click" | "press" | "tap" | "left_click" => "click",
+        "double_click" | "doubleclick" | "dblclick" | "double" => "double_click",
+        "set_text" | "fill" | "replace" | "enter_text" | "input" | "set" => "set_text",
+        "type" | "append" | "write" => "type",
+        _ => "invalid",
+    }
+}
+
+fn normalize_key_combo(raw: &str) -> String {
+    let parts: Vec<String> = raw
+        .split('+')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    let last = parts.len() - 1;
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, tok)| {
+            let low = tok.to_ascii_lowercase();
+            if i < last {
+                match low.as_str() {
+                    "ctl" | "control" => "ctrl".to_string(),
+                    "cmd" | "win" | "meta" | "logo" => "super".to_string(),
+                    "option" => "alt".to_string(),
+                    _ => low,
+                }
+            } else {
+                match low.as_str() {
+                    "enter" => "Return".to_string(),
+                    "esc" => "Escape".to_string(),
+                    "del" => "Delete".to_string(),
+                    "bs" => "BackSpace".to_string(),
+                    "pgup" | "pageup" => "page_up".to_string(),
+                    "pgdn" | "pagedown" => "page_down".to_string(),
+                    _ => tok,
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn compact_app_entry(app: &DesktopEntry) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".to_string(), json!(app.id));
+    obj.insert("name".to_string(), json!(app.name));
+    obj.insert("exec".to_string(), json!(app.exec));
+    obj.insert("command".to_string(), json!(app.command));
+    if !app.categories.is_empty() {
+        obj.insert("categories".to_string(), json!(app.categories));
+    }
+    if !app.comment.is_empty() {
+        obj.insert("comment".to_string(), json!(app.comment));
+    }
+    Value::Object(obj)
+}
+
+fn not_running_err(action: &str) -> Value {
+    json!({
+        "ok": false,
+        "error": format!("Display is not running (cannot run {action})"),
+        "hint": "Call display_start() or display_launch(command=\"...\") first.",
+    })
 }
 
 fn active_socket() -> Option<String> {
@@ -263,6 +473,16 @@ fn load_dock_config() -> Vec<DesktopEntry> {
     Vec::new()
 }
 
+fn wait_cdp_port_ready(port: u16) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    for _ in 0..10 {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[derive(Clone)]
 pub struct AmiceServer {
     inspector: Arc<UnifiedInspector>,
@@ -277,14 +497,131 @@ impl AmiceServer {
         }
     }
 
+    async fn wait_launched_window(
+        &self,
+        launched_app: &str,
+        before_ids: &HashSet<i64>,
+        cdp_port: Option<u64>,
+    ) -> Option<Value> {
+        let needle = launched_app.to_lowercase();
+        let mut found = None;
+        for _ in 0..24 {
+            let snap = list_windows_async(None).await;
+            if let Some(wins) = snap.get("windows").and_then(Value::as_array) {
+                let candidate = wins
+                    .iter()
+                    .find(|w| {
+                        let id = w.get("id").and_then(Value::as_i64).unwrap_or(-1);
+                        let sz = w
+                            .get("client_size")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        sz > 0 && !before_ids.contains(&id)
+                    })
+                    .or_else(|| {
+                        wins.iter().find(|w| {
+                            let sz = w
+                                .get("client_size")
+                                .and_then(Value::as_array)
+                                .and_then(|a| a.first())
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            let app_s = w.get("app").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                            let id_s = w.get("app_id").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                            sz > 0 && !needle.is_empty() && (app_s.contains(&needle) || id_s.contains(&needle))
+                        })
+                    });
+                if let Some(w) = candidate {
+                    found = Some(w.clone());
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        if let Some(port) = cdp_port.and_then(|p| u16::try_from(p).ok()) {
+            tokio::task::spawn_blocking(move || wait_cdp_port_ready(port)).await.ok();
+        }
+        found
+    }
+
+    async fn launch_and_wait(&self, command: &str) -> Value {
+        let trimmed = command.trim();
+        let is_shell = trimmed.is_empty()
+            || matches!(trimmed, "shell" | "amice" | "default" | "desktop" | "amice-desk");
+
+        let before_ids: HashSet<i64> = list_windows_async(None)
+            .await
+            .get("windows")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|w| w.get("id").and_then(Value::as_i64))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut res = launch_app(command);
+        if res.get("ok").and_then(Value::as_bool) != Some(true) {
+            let suggestions: Vec<Value> = search_applications(trimmed, "", 5, false)
+                .iter()
+                .map(compact_app_entry)
+                .collect();
+            if let Some(obj) = res.as_object_mut() {
+                if !suggestions.is_empty() {
+                    obj.insert("suggestions".to_string(), Value::Array(suggestions));
+                }
+                obj.insert(
+                    "hint".to_string(),
+                    json!("Call display_search(query=\"...\") to find an exact installed app."),
+                );
+            }
+            return res;
+        }
+
+        if is_shell {
+            return res;
+        }
+
+        let app_name = res.get("app").and_then(Value::as_str).unwrap_or("").to_string();
+        let cdp_port = res.get("debug_port").and_then(Value::as_u64);
+        let ready_win = self.wait_launched_window(&app_name, &before_ids, cdp_port).await;
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("ready".to_string(), json!(ready_win.is_some()));
+            if let Some(w) = ready_win {
+                obj.insert("window".to_string(), w);
+            } else {
+                obj.insert(
+                    "hint".to_string(),
+                    json!("Window did not map yet; call display_windows() in a moment."),
+                );
+            }
+        }
+        res
+    }
+
     async fn run_insta_click_inner(
         &self,
         app: &str,
         name: &str,
         action: &str,
         text: &str,
+        submit: bool,
         nth: usize,
     ) -> Value {
+        let Some(sock) = active_socket() else {
+            return not_running_err("display_insta_click");
+        };
+        let norm_act = normalize_click_action(action);
+        if norm_act == "invalid" {
+            return json!({
+                "ok": false,
+                "error": format!("Unknown action '{action}'"),
+                "hint": "Use one of: 'click', 'double_click', 'set_text', 'type'.",
+            });
+        }
+
         let app_opt = (!app.is_empty()).then_some(app);
         let ctx = self
             .inspector
@@ -297,14 +634,41 @@ impl AmiceServer {
                 "minimized": true,
                 "window": ctx.get("window").cloned().unwrap_or(Value::Null),
                 "error": ctx.get("warning").and_then(Value::as_str).unwrap_or("Target window is minimized"),
+                "hint": "Call display_window(action=\"unminimize\") first.",
             });
         }
 
-        let Some(matches) = ctx.get("elements").and_then(Value::as_array) else {
-            return json!({"ok": false, "error": format!("Element '{name}' not found in active application")});
-        };
+        let matches = ctx
+            .get("elements")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         if matches.is_empty() {
-            return json!({"ok": false, "error": format!("Element '{name}' not found in active application")});
+            let preview_ctx = self
+                .inspector
+                .inspect_with_context(app_opt, true, true, None, None, false)
+                .await;
+            let available: Vec<Value> = preview_ctx
+                .get("elements")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .take(12)
+                        .filter_map(|el| {
+                            let ename = el.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+                            let erole = el.get("role").and_then(Value::as_str).unwrap_or("");
+                            Some(json!({"name": ename, "role": erole, "center": el.get("center")}))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return json!({
+                "ok": false,
+                "error": format!("Element '{name}' not found"),
+                "window": ctx.get("window").cloned().unwrap_or(Value::Null),
+                "available_elements": available,
+                "hint": "Pick one of 'available_elements', call display_elements(query=\"...\"), or click coordinates via display_click(x, y).",
+            });
         }
 
         let idx = nth.min(matches.len() - 1);
@@ -323,75 +687,83 @@ impl AmiceServer {
         }
         let cx = center[0].as_i64().unwrap_or(0) as i32;
         let cy = center[1].as_i64().unwrap_or(0) as i32;
-        let sock = active_socket();
 
-        let res = match action {
-            "click" => pointer_click("left", Some(cx), Some(cy), sock.as_deref()),
-            "double_click" => pointer_double_click(Some(cx), Some(cy), sock.as_deref()),
+        let res = match norm_act {
+            "click" => pointer_click("left", Some(cx), Some(cy), Some(sock.as_str())),
+            "double_click" => pointer_double_click(Some(cx), Some(cy), Some(sock.as_str())),
             "set_text" => {
-                let mut r = pointer_click("left", Some(cx), Some(cy), sock.as_deref());
+                let mut r = pointer_click("left", Some(cx), Some(cy), Some(sock.as_str()));
                 if r.is_ok() {
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    r = keyboard_key_combo("ctrl+a", sock.as_deref());
+                    r = keyboard_key_combo("ctrl+a", Some(sock.as_str()));
                 }
                 if r.is_ok() {
                     tokio::time::sleep(Duration::from_millis(30)).await;
-                    r = keyboard_key_combo("backspace", sock.as_deref());
+                    r = keyboard_key_combo("BackSpace", Some(sock.as_str()));
                 }
-                if r.is_ok() {
+                if r.is_ok() && !text.is_empty() {
                     tokio::time::sleep(Duration::from_millis(30)).await;
-                    r = keyboard_type_text(text, sock.as_deref());
+                    r = keyboard_type_text(text, Some(sock.as_str()));
+                }
+                if r.is_ok() && submit {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    r = keyboard_key_combo("Return", Some(sock.as_str()));
                 }
                 r
             }
             "type" => {
-                let mut r = pointer_click("left", Some(cx), Some(cy), sock.as_deref());
-                if r.is_ok() {
+                let mut r = pointer_click("left", Some(cx), Some(cy), Some(sock.as_str()));
+                if r.is_ok() && !text.is_empty() {
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    r = keyboard_type_text(text, sock.as_deref());
+                    r = keyboard_type_text(text, Some(sock.as_str()));
+                }
+                if r.is_ok() && submit {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    r = keyboard_key_combo("Return", Some(sock.as_str()));
                 }
                 r
             }
-            other => return json!({"ok": false, "error": format!("Unknown action '{other}'")}),
+            _ => Err("Invalid action".to_string()),
         };
 
         if let Err(e) = res {
             return json!({"ok": false, "error": e});
         }
+        tokio::time::sleep(Duration::from_millis(60)).await;
 
         json!({
             "ok": true,
             "target": target.get("name").cloned().unwrap_or(json!("")),
             "role": target.get("role").cloned().unwrap_or(json!("")),
-            "action": action,
+            "action": norm_act,
             "clicked_at": [cx, cy],
         })
     }
 
-    fn run_search_inner(&self, args: DisplaySearchArgs) -> Value {
+    async fn run_search_inner(&self, args: DisplaySearchArgs) -> Value {
         let all_apps = get_installed_applications(args.refresh);
-        let matches = search_applications(&args.query, &args.category, args.limit, args.refresh);
+        let limit = args.limit.clamp(1, 200);
+        let matches = search_applications(&args.query, &args.category, limit, args.refresh);
+        let compact: Vec<Value> = matches.iter().map(compact_app_entry).collect();
+        let first_exec = matches.first().map(|a| (a.exec.clone(), a.name.clone()));
+
         let mut res = json!({
             "ok": true,
             "query": args.query,
-            "count": matches.len(),
+            "count": compact.len(),
             "total_installed": all_apps.len(),
-            "applications": matches,
+            "applications": compact,
         });
         if args.launch_first {
-            if let Some(top) = res
-                .get("applications")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .cloned()
-            {
-                let exec_cmd = top.get("exec").and_then(Value::as_str).unwrap_or("");
-                let name = top.get("name").and_then(Value::as_str).unwrap_or("");
-                let launch_res = launch_app(exec_cmd);
+            if let Some((exec_cmd, name)) = first_exec {
+                let launch_res = self.launch_and_wait(&exec_cmd).await;
                 if let Some(obj) = res.as_object_mut() {
                     obj.insert("launched".to_string(), launch_res);
                     obj.insert("launched_app".to_string(), json!(name));
                 }
+            } else if let Some(obj) = res.as_object_mut() {
+                obj.insert("launched".to_string(), json!({"ok": false, "error": "No matching app found"}));
+                obj.insert("hint".to_string(), json!("Try a shorter keyword or display_applist()."));
             }
         }
         res
@@ -400,82 +772,89 @@ impl AmiceServer {
 
 #[tool_router]
 impl AmiceServer {
-    #[tool(description = "Return the active amice display state, compositor, window summary, and metadata.")]
+    #[tool(description = "Get display status (running, compositor, socket, active window summary, agent_control mode).")]
     async fn display_status(&self) -> String {
         display_status_with_windows().to_string()
     }
 
-    #[tool(description = "Sense all open compositor windows and their states: id, app_id, app, title, minimized, maximized, activated, fullscreen, visible, occluded, and bbox.")]
+    #[tool(description = "List all open windows with id, app, title, state (activated/minimized/maximized/occluded), and [x, y, w, h] bbox.")]
     async fn display_windows(&self) -> String {
         list_windows_async(None).await.to_string()
     }
 
-    #[tool(description = "Manage multi-window state inside the amice display (minimize, unminimize, maximize, unmaximize, restore, fullscreen, unfullscreen, focus, activate, close, minimize_all, toggle_minimize, toggle_maximize).")]
+    #[tool(description = "Control window state: focus, minimize, unminimize, maximize, unmaximize, restore, fullscreen, close, or minimize_all.")]
     async fn display_window(&self, Parameters(args): Parameters<DisplayWindowArgs>) -> String {
-        window_action_async(
-            &args.action,
-            (!args.window.is_empty()).then_some(args.window.as_str()),
-            args.window_id,
-            (!args.app.is_empty()).then_some(args.app.as_str()),
-            None,
-        )
-        .await
-        .to_string()
+        let act = normalize_window_action(&args.action);
+        let numeric_window = args
+            .window_id
+            .or_else(|| args.window.trim().parse::<i64>().ok());
+        let window_query = (numeric_window.is_none() && !args.window.trim().is_empty())
+            .then_some(args.window.trim());
+        let app_query = (!args.app.trim().is_empty()).then_some(args.app.trim());
+        window_action_async(&act, window_query, numeric_window, app_query, None)
+            .await
+            .to_string()
     }
 
-    #[tool(description = "Search installed desktop applications across XDG, Snap, and Flatpak catalogs like the system search bar.")]
+    #[tool(description = "Search installed desktop apps by name/keyword/category, optionally launching the top match (launch_first=true).")]
     async fn display_search(&self, Parameters(args): Parameters<DisplaySearchArgs>) -> String {
-        self.run_search_inner(args).to_string()
+        self.run_search_inner(args).await.to_string()
     }
 
-    #[tool(description = "Alias for display_search application discovery and launch pipeline.")]
-    async fn display_search_apps(&self, Parameters(args): Parameters<DisplaySearchArgs>) -> String {
-        self.run_search_inner(args).to_string()
-    }
-
-    #[tool(description = "Start the nested amice Wayland display compositor (defaults to Desktop Shell with Dock & App List).")]
+    #[tool(description = "Start the nested display session (leave command empty for the Desktop Shell).")]
     async fn display_start(&self, Parameters(args): Parameters<DisplayStartArgs>) -> String {
         let cmd = parse_command(&args.command);
         display_start_inner(Some(cmd), None).to_string()
     }
 
-    #[tool(description = "Acquire, release, or inspect agent control lock ('take', 'release', 'status'). Shows the control gradient and restricts host user manipulation while active.")]
+    #[tool(description = "Lock ('take'), unlock ('release'), or check ('status') agent control mode on the display.")]
     async fn display_control(&self, Parameters(args): Parameters<DisplayControlArgs>) -> String {
-        crate::client::ctl_agent_control(&args.action).to_string()
+        let act = normalize_control_action(&args.action);
+        if act == "invalid" {
+            return json!({
+                "ok": false,
+                "error": format!("Unknown control action '{}'", args.action),
+                "hint": "Use 'take', 'release', or 'status'.",
+            })
+            .to_string();
+        }
+        crate::client::ctl_agent_control(act).to_string()
     }
 
-    #[tool(description = "Launch an application in the amice display. Starts the display if not running.")]
+    #[tool(description = "Launch an app by name, desktop ID, or command (starts display if needed and waits until its window is ready).")]
     async fn display_launch(&self, Parameters(args): Parameters<DisplayLaunchArgs>) -> String {
         crate::client::engage_agent_control();
-        launch_app(&args.command).to_string()
+        self.launch_and_wait(&args.command).await.to_string()
     }
 
-    #[tool(description = "Terminate the amice display session, private bus, and running apps.")]
+    #[tool(description = "Stop the nested display session and close all sandboxed apps.")]
     async fn display_stop(&self) -> String {
         display_stop_inner().to_string()
     }
 
-    #[tool(description = "Inspect or interact with the desktop dock ('list', 'launch', 'add', 'remove').")]
+    #[tool(description = "List, launch, pin ('add'), or unpin ('remove') apps on the desktop dock.")]
     async fn display_dock(&self, Parameters(args): Parameters<DisplayDockArgs>) -> String {
         let mut items = load_dock_config();
         let cfg_path = dock_config_file();
+        let act = args.action.trim().to_ascii_lowercase();
 
-        let val = if args.action == "list" && args.launch.is_empty() && args.add.is_empty() && args.remove.is_empty() {
+        let val = if act == "list" && args.launch.is_empty() && args.add.is_empty() && args.remove.is_empty() {
             let win_snap = list_windows_async(None).await;
             let running_windows = win_snap
                 .get("windows")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            let compact_dock: Vec<Value> = items.iter().map(compact_app_entry).collect();
             json!({
                 "ok": true,
-                "count": items.len(),
-                "dock": items,
+                "count": compact_dock.len(),
+                "dock": compact_dock,
                 "running_windows": running_windows,
                 "running_count": running_windows.len(),
                 "has_app_grid_button": true,
             })
-        } else if args.action == "launch" || !args.launch.is_empty() {
+        } else if act == "launch" || !args.launch.is_empty() {
             let target = args.launch.trim().to_lowercase();
             let matched = items
                 .iter()
@@ -487,11 +866,15 @@ impl AmiceServer {
             match matched {
                 Some(m) => {
                     crate::client::engage_agent_control();
-                    launch_app(&m.exec)
+                    self.launch_and_wait(&m.exec).await
                 }
-                None => json!({"ok": false, "error": format!("Application '{}' not found in dock", args.launch)}),
+                None => json!({
+                    "ok": false,
+                    "error": format!("Application '{}' not found in dock or catalog", args.launch),
+                    "hint": "Call display_search(query=\"...\") to find the app name.",
+                }),
             }
-        } else if args.action == "add" || !args.add.is_empty() {
+        } else if act == "add" || !args.add.is_empty() {
             let target = args.add.trim();
             if target.is_empty() {
                 json!({"ok": false, "error": "Specify 'add' application name to pin"})
@@ -507,7 +890,7 @@ impl AmiceServer {
             } else {
                 json!({"ok": false, "error": format!("Cannot find application '{target}' to pin")})
             }
-        } else if args.action == "remove" || !args.remove.is_empty() {
+        } else if act == "remove" || !args.remove.is_empty() {
             let target = args.remove.trim();
             if target.is_empty() {
                 json!({"ok": false, "error": "Specify 'remove' application name to unpin"})
@@ -523,17 +906,22 @@ impl AmiceServer {
                 json!({"ok": true, "removed": target, "dock_count": filtered.len()})
             }
         } else {
-            json!({"ok": false, "error": format!("Unknown dock action '{}'", args.action)})
+            json!({
+                "ok": false,
+                "error": format!("Unknown dock action '{}'", args.action),
+                "hint": "Use action='list', 'launch', 'add', or 'remove'.",
+            })
         };
         val.to_string()
     }
 
-    #[tool(description = "Query the complete desktop application list / grid filtered by category or search query.")]
+    #[tool(description = "List apps available in the Desktop App Grid, optionally filtered by category or query.")]
     async fn display_applist(&self, Parameters(args): Parameters<DisplayApplistArgs>) -> String {
+        let limit = args.limit.clamp(1, 200);
         if args.query.is_empty() && args.category.is_empty() {
             let all = get_installed_applications(false);
             let total = all.len();
-            let slice: Vec<_> = all.into_iter().take(args.limit).collect();
+            let slice: Vec<Value> = all.iter().take(limit).map(compact_app_entry).collect();
             json!({
                 "ok": true,
                 "count": total,
@@ -541,28 +929,31 @@ impl AmiceServer {
             })
             .to_string()
         } else {
-            let matches = search_applications(&args.query, &args.category, args.limit, false);
+            let matches = search_applications(&args.query, &args.category, limit, false);
+            let compact: Vec<Value> = matches.iter().map(compact_app_entry).collect();
             json!({
                 "ok": true,
                 "query": args.query,
                 "category": args.category,
-                "count": matches.len(),
-                "applications": matches,
+                "count": compact.len(),
+                "applications": compact,
             })
             .to_string()
         }
     }
 
-    #[tool(description = "Inspect interactive UI elements on the target or foreground window with window state, button colors, and layout colors (set include_colors=false for geometry-only inspection).")]
+    #[tool(description = "List visible UI elements (name, role, [x, y] center, colors) of the active window or desktop shell. Use before clicking.")]
     async fn display_elements(&self, Parameters(args): Parameters<DisplayElementsArgs>) -> String {
+        let query = (!args.query.trim().is_empty()).then_some(args.query.trim());
+        let role = (!args.role.trim().is_empty()).then_some(args.role.trim());
         let mut ctx = self
             .inspector
             .inspect_with_context(
                 (!args.app.is_empty()).then_some(args.app.as_str()),
                 true,
                 args.in_viewport_only,
-                (!args.query.trim().is_empty()).then_some(args.query.trim()),
-                None,
+                query,
+                role,
                 args.include_colors,
             )
             .await;
@@ -573,11 +964,13 @@ impl AmiceServer {
             .cloned()
             .unwrap_or_default();
         let total = all_elements.len();
-        let limited: Vec<Value> = all_elements.into_iter().take(args.limit).collect();
+        let limit = args.limit.clamp(1, 200);
+        let limited: Vec<Value> = all_elements.into_iter().take(limit).collect();
 
         let mut res = serde_json::Map::new();
         res.insert("ok".to_string(), json!(true));
         res.insert("count".to_string(), json!(total));
+        res.insert("returned".to_string(), json!(limited.len()));
         res.insert("elements".to_string(), Value::Array(limited));
         res.insert("window".to_string(), ctx.get("window").cloned().unwrap_or(Value::Null));
         res.insert(
@@ -595,39 +988,50 @@ impl AmiceServer {
                 "warning".to_string(),
                 ctx.get("warning").cloned().unwrap_or(Value::Null),
             );
+            res.insert(
+                "hint".to_string(),
+                json!("Target window is minimized; call display_window(action=\"unminimize\")."),
+            );
         }
         Value::Object(res).to_string()
     }
 
-    #[tool(description = "Perform a semantic action on a UI element found by name ('click', 'double_click', 'set_text', 'type').")]
+    #[tool(description = "Find a UI element by its visible name/label and click, double-click, or type into it (auto-scrolls if needed).")]
     async fn display_insta_click(&self, Parameters(args): Parameters<DisplayInstaClickArgs>) -> String {
-        self.run_insta_click_inner(&args.app, &args.name, &args.action, &args.text, args.nth)
-            .await
-            .to_string()
+        self.run_insta_click_inner(
+            &args.app,
+            &args.name,
+            &args.action,
+            &args.text,
+            args.submit,
+            args.nth,
+        )
+        .await
+        .to_string()
     }
 
-    #[tool(description = "Scroll vertically (dy, positive=down, negative=up) or horizontally (dx).")]
+    #[tool(description = "Scroll the mouse wheel vertically (dy: +down / -up) or horizontally (dx).")]
     async fn display_scroll(&self, Parameters(args): Parameters<DisplayScrollArgs>) -> String {
-        let sock = active_socket();
-        match pointer_scroll(args.dy, args.dx, sock.as_deref()) {
+        let Some(sock) = active_socket() else {
+            return not_running_err("display_scroll").to_string();
+        };
+        match pointer_scroll(args.dy, args.dx, Some(sock.as_str())) {
             Ok(()) => json!({"ok": true, "scrolled": {"dy": args.dy, "dx": args.dx}}).to_string(),
             Err(e) => json!({"ok": false, "error": e}).to_string(),
         }
     }
 
-    #[tool(description = "Capture a PNG screenshot of the amice nested Wayland display natively.")]
+    #[tool(description = "Save a PNG screenshot of the display (includes cursor and active UI).")]
     async fn display_screenshot(&self, Parameters(args): Parameters<DisplayScreenshotArgs>) -> String {
-        let st = display_status();
-        if st.get("running").and_then(Value::as_bool) != Some(true) {
-            return json!({"ok": false, "error": "Display is not running"}).to_string();
-        }
+        let Some(sock) = active_socket() else {
+            return not_running_err("display_screenshot").to_string();
+        };
         let target_path = if args.output_path.is_empty() {
             logs_dir().join("screenshot.png")
         } else {
             PathBuf::from(&args.output_path)
         };
-        let sock = st.get("socket").and_then(Value::as_str);
-        match capture_png_file(&target_path, sock) {
+        match capture_png_file(&target_path, Some(sock.as_str())) {
             Ok(size) => json!({
                 "ok": true,
                 "path": target_path.to_string_lossy().to_string(),
@@ -638,99 +1042,154 @@ impl AmiceServer {
         }
     }
 
-    #[tool(description = "Manage browser tabs for CDP-enabled browser applications ('list', 'switch', 'new', 'close', 'navigate').")]
+    #[tool(description = "Control browser tabs via CDP: list open tabs, navigate to a URL, open a new tab, switch tabs, or close a tab.")]
     async fn display_tabs(&self, Parameters(args): Parameters<DisplayTabsArgs>) -> String {
-        match args.action.as_str() {
+        let act = normalize_tab_action(&args.action);
+        match act.as_str() {
             "list" => json!({"ok": true, "tabs": self.inspector.list_tabs().await}),
             "switch" => {
+                if args.target_id.trim().is_empty() {
+                    return json!({
+                        "ok": false,
+                        "error": "Missing target_id for tab switch",
+                        "tabs": self.inspector.list_tabs().await,
+                        "hint": "Pass a tab 'id' from 'tabs' as target_id.",
+                    })
+                    .to_string();
+                }
                 crate::client::engage_agent_control();
-                let ok = self.inspector.switch_tab(&args.target_id).await;
-                json!({"ok": ok, "target_id": args.target_id})
+                let ok = self.inspector.switch_tab(args.target_id.trim()).await;
+                json!({"ok": ok, "target_id": args.target_id.trim()})
             }
             "new" => {
                 crate::client::engage_agent_control();
-                let url = if args.url.is_empty() {
-                    "about:blank"
-                } else {
-                    args.url.as_str()
-                };
-                let tab = self.inspector.new_tab(url).await;
-                json!({"ok": true, "tab": tab})
+                let url = normalize_url(&args.url);
+                let tab = self.inspector.new_tab(&url).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                json!({"ok": !tab.is_null(), "tab": tab, "url": url})
             }
             "close" => {
                 crate::client::engage_agent_control();
                 let ok = self
                     .inspector
-                    .close_tab((!args.target_id.is_empty()).then_some(args.target_id.as_str()))
+                    .close_tab((!args.target_id.trim().is_empty()).then_some(args.target_id.trim()))
                     .await;
-                json!({"ok": ok, "target_id": args.target_id})
+                json!({"ok": ok, "target_id": args.target_id.trim()})
             }
             "navigate" => {
-                if args.url.is_empty() {
-                    json!({"ok": false, "error": "Missing url argument"})
+                if args.url.trim().is_empty() {
+                    json!({
+                        "ok": false,
+                        "error": "Missing url argument",
+                        "hint": "Provide url='https://example.com'.",
+                    })
                 } else {
                     crate::client::engage_agent_control();
-                    let ok = self.inspector.navigate(&args.url).await;
-                    json!({"ok": ok, "navigated_to": args.url})
+                    let url = normalize_url(&args.url);
+                    let ok = self.inspector.navigate(&url).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let mut out = json!({"ok": ok, "navigated_to": url});
+                    if !ok {
+                        out["tabs"] = json!(self.inspector.list_tabs().await);
+                        out["hint"] = json!("Ensure a CDP browser (Chromium/Chrome/Brave) is launched and open.");
+                    }
+                    out
                 }
             }
-            other => json!({"ok": false, "error": format!("Unknown tab action '{other}'")}),
+            other => json!({
+                "ok": false,
+                "error": format!("Unknown tab action '{other}'"),
+                "hint": "Use action='list', 'navigate', 'new', 'switch', or 'close'.",
+            }),
         }
         .to_string()
     }
 
-    #[tool(description = "Type arbitrary text string directly into the active display window.")]
+    #[tool(description = "Type text into whichever input field currently has focus.")]
     async fn display_type(&self, Parameters(args): Parameters<DisplayTypeArgs>) -> String {
-        let sock = active_socket();
-        match keyboard_type_text(&args.text, sock.as_deref()) {
-            Ok(()) => json!({"ok": true, "typed": args.text}).to_string(),
+        let Some(sock) = active_socket() else {
+            return not_running_err("display_type").to_string();
+        };
+        if args.text.is_empty() {
+            return json!({"ok": false, "error": "Empty text", "hint": "Provide non-empty text to type."})
+                .to_string();
+        }
+        match keyboard_type_text(&args.text, Some(sock.as_str())) {
+            Ok(()) => {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                json!({"ok": true, "typed": args.text}).to_string()
+            }
             Err(e) => json!({"ok": false, "error": e}).to_string(),
         }
     }
 
-    #[tool(description = "Execute a key combo (e.g. 'Return', 'Escape', 'ctrl+c', 'BackSpace').")]
+    #[tool(description = "Press a key or keyboard shortcut (e.g. 'Return', 'Escape', 'Tab', 'ctrl+c', 'ctrl+l').")]
     async fn display_key(&self, Parameters(args): Parameters<DisplayKeyArgs>) -> String {
-        let sock = active_socket();
-        match keyboard_key_combo(&args.combo, sock.as_deref()) {
-            Ok(()) => json!({"ok": true, "combo": args.combo}).to_string(),
-            Err(e) => json!({"ok": false, "error": e}).to_string(),
+        let Some(sock) = active_socket() else {
+            return not_running_err("display_key").to_string();
+        };
+        let normalized = normalize_key_combo(&args.combo);
+        if normalized.is_empty() {
+            return json!({"ok": false, "error": "Empty key combo"}).to_string();
+        }
+        match keyboard_key_combo(&normalized, Some(sock.as_str())) {
+            Ok(()) => {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                json!({"ok": true, "combo": normalized}).to_string()
+            }
+            Err(e) => json!({
+                "ok": false,
+                "error": e,
+                "hint": "Use key names like 'Return', 'Escape', 'Tab', 'BackSpace', 'Up', 'Down', or combos like 'ctrl+c'.",
+            })
+            .to_string(),
         }
     }
 
-    #[tool(description = "Click mouse button at specific (x, y) coordinates or current position.")]
+    #[tool(description = "Click the mouse button ('left', 'right', or 'middle') at pixel (x, y) or current position.")]
     async fn display_click(&self, Parameters(args): Parameters<DisplayClickArgs>) -> String {
-        let sock = active_socket();
-        match pointer_click(&args.button, args.x, args.y, sock.as_deref()) {
-            Ok(()) => json!({"ok": true, "clicked": [args.x, args.y], "button": args.button}).to_string(),
+        let Some(sock) = active_socket() else {
+            return not_running_err("display_click").to_string();
+        };
+        match pointer_click(&args.button, args.x, args.y, Some(sock.as_str())) {
+            Ok(()) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                json!({"ok": true, "clicked": [args.x, args.y], "button": args.button}).to_string()
+            }
             Err(e) => json!({"ok": false, "error": e}).to_string(),
         }
     }
 
-    #[tool(description = "Move pointer to absolute coordinates (x, y) on the display.")]
+    #[tool(description = "Move the cursor smoothly to pixel coordinates (x, y).")]
     async fn display_move(&self, Parameters(args): Parameters<DisplayMoveArgs>) -> String {
-        let sock = active_socket();
-        match pointer_move(args.x, args.y, sock.as_deref()) {
+        let Some(sock) = active_socket() else {
+            return not_running_err("display_move").to_string();
+        };
+        match pointer_move(args.x, args.y, Some(sock.as_str())) {
             Ok(()) => json!({"ok": true, "moved_to": [args.x, args.y]}).to_string(),
             Err(e) => json!({"ok": false, "error": e}).to_string(),
         }
     }
 
-    #[tool(description = "Execute multiple automation steps sequentially ('click', 'move', 'type', 'key', 'wait', 'insta_click').")]
+    #[tool(description = "Run multiple UI steps in order ('click', 'move', 'type', 'key', 'wait', 'insta_click').")]
     async fn display_batch(&self, Parameters(args): Parameters<DisplayBatchArgs>) -> String {
-        let sock = active_socket();
+        let Some(sock) = active_socket() else {
+            return not_running_err("display_batch").to_string();
+        };
         let mut results = Vec::with_capacity(args.steps.len());
         for step in args.steps {
-            match step.action.as_str() {
+            let act = step.action.trim().to_ascii_lowercase();
+            match act.as_str() {
                 "click" => {
                     let btn = step.button.as_deref().unwrap_or("left");
-                    let res = pointer_click(btn, step.x, step.y, sock.as_deref());
+                    let res = pointer_click(btn, step.x, step.y, Some(sock.as_str()));
                     results.push(match res {
                         Ok(()) => json!({"action": "click", "ok": true}),
                         Err(e) => json!({"action": "click", "ok": false, "error": e}),
                     });
                 }
                 "move" => {
-                    let res = pointer_move(step.x.unwrap_or(0), step.y.unwrap_or(0), sock.as_deref());
+                    let res = pointer_move(step.x.unwrap_or(0), step.y.unwrap_or(0), Some(sock.as_str()));
                     results.push(match res {
                         Ok(()) => json!({"action": "move", "ok": true}),
                         Err(e) => json!({"action": "move", "ok": false, "error": e}),
@@ -738,22 +1197,22 @@ impl AmiceServer {
                 }
                 "type" => {
                     let txt = step.text.as_deref().unwrap_or("");
-                    let res = keyboard_type_text(txt, sock.as_deref());
+                    let res = keyboard_type_text(txt, Some(sock.as_str()));
                     results.push(match res {
                         Ok(()) => json!({"action": "type", "ok": true}),
                         Err(e) => json!({"action": "type", "ok": false, "error": e}),
                     });
                 }
                 "key" => {
-                    let combo = step.combo.as_deref().unwrap_or("");
-                    let res = keyboard_key_combo(combo, sock.as_deref());
+                    let combo = normalize_key_combo(step.combo.as_deref().unwrap_or(""));
+                    let res = keyboard_key_combo(&combo, Some(sock.as_str()));
                     results.push(match res {
-                        Ok(()) => json!({"action": "key", "ok": true}),
+                        Ok(()) => json!({"action": "key", "ok": true, "combo": combo}),
                         Err(e) => json!({"action": "key", "ok": false, "error": e}),
                     });
                 }
                 "wait" => {
-                    let secs = step.duration.unwrap_or(0.2).max(0.0);
+                    let secs = step.duration.unwrap_or(0.2).clamp(0.0, 10.0);
                     tokio::time::sleep(Duration::from_secs_f64(secs)).await;
                     results.push(json!({"action": "wait", "ok": true}));
                 }
@@ -764,13 +1223,19 @@ impl AmiceServer {
                             step.name.as_deref().unwrap_or(""),
                             step.click_action.as_deref().unwrap_or("click"),
                             step.text.as_deref().unwrap_or(""),
+                            false,
                             0,
                         )
                         .await;
                     results.push(json!({"action": "insta_click", "result": r}));
                 }
                 other => {
-                    results.push(json!({"action": other, "ok": false, "error": "Unknown step action"}));
+                    results.push(json!({
+                        "action": other,
+                        "ok": false,
+                        "error": "Unknown step action",
+                        "hint": "Valid steps: click, move, type, key, wait, insta_click.",
+                    }));
                 }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -778,11 +1243,16 @@ impl AmiceServer {
         json!({"ok": true, "results": results}).to_string()
     }
 
-    #[tool(description = "Inspect active amice display targets, ports, windows, and control routes.")]
+    #[tool(description = "Inspect active display diagnostics: socket, compositor PID, debug protocol/ports, and open windows.")]
     async fn display_debug(&self) -> String {
         let st = display_status();
         if st.get("running").and_then(Value::as_bool) != Some(true) {
-            return json!({"ok": true, "running": false}).to_string();
+            return json!({
+                "ok": true,
+                "running": false,
+                "hint": "Call display_start() to launch the display.",
+            })
+            .to_string();
         }
         let sock = st.get("socket").and_then(Value::as_str);
         let win_snap = list_windows_async(sock).await;
@@ -828,4 +1298,60 @@ pub async fn run_mcp_stdio() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     server.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_common_small_model_tool_aliases() {
+        assert_eq!(normalize_control_action("lock"), "take");
+        assert_eq!(normalize_control_action("done"), "release");
+        assert_eq!(normalize_control_action(""), "status");
+
+        assert_eq!(normalize_window_action("activate"), "focus");
+        assert_eq!(normalize_window_action("min-all"), "minimize_all");
+        assert_eq!(normalize_window_action("hide"), "minimize");
+
+        assert_eq!(normalize_tab_action("open"), "new");
+        assert_eq!(normalize_tab_action("goto"), "navigate");
+        assert_eq!(normalize_tab_action("select"), "switch");
+
+        assert_eq!(normalize_url("example.com"), "https://example.com");
+        assert_eq!(normalize_url("https://a.test/x"), "https://a.test/x");
+        assert_eq!(normalize_url("data:text/html,hi"), "data:text/html,hi");
+
+        assert_eq!(normalize_click_action("press"), "click");
+        assert_eq!(normalize_click_action("fill"), "set_text");
+        assert_eq!(normalize_click_action("doubleclick"), "double_click");
+
+        assert_eq!(normalize_key_combo("enter"), "Return");
+        assert_eq!(normalize_key_combo("cmd+l"), "super+l");
+        assert_eq!(normalize_key_combo("ctl+esc"), "ctrl+Escape");
+    }
+
+    #[test]
+    fn compact_app_entry_keeps_useful_fields_without_bloat() {
+        let entry = DesktopEntry {
+            id: "org.gnome.Calculator".into(),
+            name: "Calculator".into(),
+            generic_name: "Calculator".into(),
+            comment: "Math".into(),
+            exec: "gnome-calculator".into(),
+            command: "gnome-calculator".into(),
+            args: vec!["gnome-calculator".into()],
+            icon: "org.gnome.Calculator".into(),
+            wm_class: String::new(),
+            categories: vec!["Utility".into()],
+            keywords: vec!["calc".into()],
+            terminal: false,
+            desktop_file: "/usr/share/applications/org.gnome.Calculator.desktop".into(),
+        };
+        let compact = compact_app_entry(&entry);
+        assert_eq!(compact["name"], json!("Calculator"));
+        assert_eq!(compact["exec"], json!("gnome-calculator"));
+        assert!(compact.get("desktop_file").is_none());
+        assert!(compact.get("icon").is_none());
+    }
 }

@@ -5,17 +5,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::client::{
-    capture_png_file, keyboard_key_combo, keyboard_type_text, pointer_click,
-    pointer_double_click, pointer_move, pointer_scroll,
+    capture_png_file_opts, keyboard_key_combo, keyboard_type_text, pointer_button, pointer_click,
+    pointer_click_with, pointer_double_click, pointer_drag, pointer_move_with, pointer_scroll,
+    pointer_stroke,
 };
 use crate::display::{
     display_status_with_windows, launch_app, parse_command, start as display_start_inner,
@@ -30,13 +32,14 @@ const AMICE_INSTRUCTIONS: &str = r#"amice controls a nested Wayland desktop (ami
 
 Core Rules:
 1. Launch apps cleanly: display_launch(command="calculator") or display_search(query="browser", launch_first=true). It starts the display automatically and waits for the window.
-2. Always inspect before clicking: display_elements(query="...", role="button") returns names and exact [x, y] centers.
+2. Inspect before clicking: display_elements(query="...", role="button") returns names and [x, y] centers. If filtered query/role returns 0 elements, omit query/role to list all active window elements.
 3. Click by name first: display_insta_click(name="Submit", action="click") or set text with action="set_text", text="...", submit=true.
-4. For browsers, prefer CDP tabs: display_tabs(action="navigate", url="https://..."), "list", "new", "switch", "close".
-5. Manage windows: display_windows(), display_window(action="focus|minimize|unminimize|maximize|close|minimize_all", window="...").
-6. Finish cleanly: display_control(action="release") returns control to the user.
+4. For drawing, sliders, or multi-step mouse/key sequences: prefer display_drag(x1, y1, x2, y2) or display_batch(steps=[...], fast=true) using compact 'drag', 'stroke' (points), or 'clicks' (points) steps to minimize round-trips.
+5. For screenshots: pass crop=[x, y, w, h] / max_width=640 to display_screenshot (and inline_image=true only when no file-read tool is available).
+6. For browsers, prefer CDP tabs: display_tabs(action="navigate", url="https://..."), "list", "new", "switch", "close".
+7. Finish cleanly: display_control(action="release") returns control to the user.
 
-Direct input (display_click, display_type, display_key) auto-acquires agent control and works with ASCII, Unicode, and shortcuts like 'Return' or 'ctrl+c'."#;
+Direct input (display_click, display_drag, display_type, display_key) auto-acquires agent control."#;
 
 fn default_true() -> bool {
     true
@@ -67,6 +70,9 @@ fn default_dy_10() -> i32 {
 }
 fn default_control_action() -> String {
     "status".to_string()
+}
+fn default_steps_12() -> usize {
+    12
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -242,6 +248,15 @@ pub struct DisplayScreenshotArgs {
     #[serde(default)]
     #[schemars(description = "Optional output PNG path (defaults to storage/logs/screenshot.png).")]
     pub output_path: String,
+    #[serde(default)]
+    #[schemars(description = "Optional crop region [x, y, width, height] to shrink image size and vision tokens.")]
+    pub crop: Option<[i32; 4]>,
+    #[serde(default)]
+    #[schemars(description = "Optional max width in pixels to downscale the PNG (e.g. 640).")]
+    pub max_width: Option<u32>,
+    #[serde(default)]
+    #[schemars(description = "If true, also attach the PNG inline as MCP image content (useful when client has no file-read tool).")]
+    pub inline_image: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -293,17 +308,52 @@ pub struct DisplayMoveArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct DisplayDragArgs {
+    #[schemars(description = "Start X pixel coordinate (0..width).")]
+    pub x1: i32,
+    #[schemars(description = "Start Y pixel coordinate (0..height).")]
+    pub y1: i32,
+    #[schemars(description = "End X pixel coordinate (0..width).")]
+    pub x2: i32,
+    #[schemars(description = "End Y pixel coordinate (0..height).")]
+    pub y2: i32,
+    #[serde(default = "default_button_left")]
+    #[schemars(description = "Mouse button: 'left' (default), 'right', or 'middle'.")]
+    pub button: String,
+    #[serde(default = "default_steps_12")]
+    #[schemars(description = "Interpolation steps along the drag path (default 12, range 2..60).")]
+    pub steps: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct BatchStep {
-    #[schemars(description = "Step action: 'click', 'move', 'type', 'key', 'wait', or 'insta_click'.")]
+    #[schemars(
+        description = "Step action: 'click', 'move', 'drag', 'stroke', 'clicks', 'down', 'up', 'type', 'key', 'wait', or 'insta_click'."
+    )]
     pub action: String,
     #[serde(default)]
-    #[schemars(description = "X coordinate for 'click' or 'move'.")]
+    #[schemars(description = "X coordinate for 'click', 'move', 'down', 'up', or 'drag' start.")]
     pub x: Option<i32>,
     #[serde(default)]
-    #[schemars(description = "Y coordinate for 'click' or 'move'.")]
+    #[schemars(description = "Y coordinate for 'click', 'move', 'down', 'up', or 'drag' start.")]
     pub y: Option<i32>,
     #[serde(default)]
-    #[schemars(description = "Button for 'click': 'left', 'right', or 'middle'.")]
+    #[schemars(description = "End X coordinate for 'drag'.")]
+    pub x2: Option<i32>,
+    #[serde(default)]
+    #[schemars(description = "End Y coordinate for 'drag'.")]
+    pub y2: Option<i32>,
+    #[serde(default)]
+    #[schemars(description = "List of [x, y] points for 'clicks' (multi-point stamp) or 'stroke' (dragged polyline).")]
+    pub points: Option<Vec<[i32; 2]>>,
+    #[serde(default)]
+    #[schemars(description = "Close 'stroke' polyline back to its first point.")]
+    pub close: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Interpolation steps per segment for 'drag' or 'stroke' (default 10).")]
+    pub steps: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Button for pointer actions: 'left', 'right', or 'middle'.")]
     pub button: Option<String>,
     #[serde(default)]
     #[schemars(description = "Text for 'type' or 'insta_click'.")]
@@ -329,6 +379,12 @@ pub struct BatchStep {
 pub struct DisplayBatchArgs {
     #[schemars(description = "Ordered list of sequential automation steps.")]
     pub steps: Vec<BatchStep>,
+    #[serde(default)]
+    #[schemars(description = "Skip pointer glide animation and use minimal inter-step delay (10ms) for high-throughput batches.")]
+    pub fast: bool,
+    #[serde(default = "default_true")]
+    #[schemars(description = "Return compact summary (total/succeeded/failures only) to save tokens (default true).")]
+    pub compact: bool,
 }
 
 fn normalize_control_action(raw: &str) -> &'static str {
@@ -768,6 +824,124 @@ impl AmiceServer {
         }
         res
     }
+
+    async fn exec_batch_step(&self, act: &str, step: BatchStep, glide: bool, sock: &str) -> Value {
+        let btn = step.button.as_deref().unwrap_or("left");
+        match act {
+            "click" => batch_status("click", pointer_click_with(btn, step.x, step.y, glide, Some(sock))),
+            "move" => batch_status(
+                "move",
+                pointer_move_with(step.x.unwrap_or(0), step.y.unwrap_or(0), glide, Some(sock)),
+            ),
+            "down" | "button_down" => {
+                batch_status(act, pointer_button(btn, true, step.x, step.y, glide, Some(sock)))
+            }
+            "up" | "button_up" => {
+                batch_status(act, pointer_button(btn, false, step.x, step.y, glide, Some(sock)))
+            }
+            "drag" => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2)) = (step.x, step.y, step.x2, step.y2) else {
+                    return json!({"action": "drag", "ok": false, "error": "Missing x, y, x2, or y2"});
+                };
+                let steps = step.steps.unwrap_or(10);
+                batch_status("drag", pointer_drag(btn, x1, y1, x2, y2, steps, glide, Some(sock)))
+            }
+            "stroke" => {
+                let pts = step.points.unwrap_or_default();
+                let close = step.close.unwrap_or(false);
+                let steps = step.steps.unwrap_or(10);
+                batch_status("stroke", pointer_stroke(btn, &pts, close, steps, glide, Some(sock)))
+            }
+            "clicks" => {
+                let pts = step.points.unwrap_or_default();
+                if pts.is_empty() {
+                    return json!({"action": "clicks", "ok": false, "error": "Empty points list"});
+                }
+                let pause = if glide { 35 } else { 10 };
+                let mut res = Ok(());
+                for (i, [px, py]) in pts.iter().enumerate() {
+                    if let Err(e) = pointer_click_with(btn, Some(*px), Some(*py), glide, Some(sock)) {
+                        res = Err(e);
+                        break;
+                    }
+                    if i + 1 < pts.len() {
+                        tokio::time::sleep(Duration::from_millis(pause)).await;
+                    }
+                }
+                batch_status("clicks", res)
+            }
+            "type" => batch_status(
+                "type",
+                keyboard_type_text(step.text.as_deref().unwrap_or(""), Some(sock)),
+            ),
+            "key" => {
+                let combo = normalize_key_combo(step.combo.as_deref().unwrap_or(""));
+                match keyboard_key_combo(&combo, Some(sock)) {
+                    Ok(()) => json!({"action": "key", "ok": true, "combo": combo}),
+                    Err(e) => json!({"action": "key", "ok": false, "error": e}),
+                }
+            }
+            "wait" => {
+                let secs = step.duration.unwrap_or(0.2).clamp(0.0, 10.0);
+                tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+                json!({"action": "wait", "ok": true})
+            }
+            "insta_click" => {
+                let r = self
+                    .run_insta_click_inner(
+                        step.app.as_deref().unwrap_or(""),
+                        step.name.as_deref().unwrap_or(""),
+                        step.click_action.as_deref().unwrap_or("click"),
+                        step.text.as_deref().unwrap_or(""),
+                        false,
+                        0,
+                    )
+                    .await;
+                let ok = r.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                json!({"action": "insta_click", "ok": ok, "result": r})
+            }
+            other => json!({
+                "action": other,
+                "ok": false,
+                "error": "Unknown step action",
+                "hint": "Valid steps: click, move, drag, stroke, clicks, down, up, type, key, wait, insta_click.",
+            }),
+        }
+    }
+}
+
+fn batch_status(action: &str, res: Result<(), String>) -> Value {
+    match res {
+        Ok(()) => json!({"action": action, "ok": true}),
+        Err(e) => json!({"action": action, "ok": false, "error": e}),
+    }
+}
+
+fn format_batch_reply(
+    total: usize,
+    succeeded: usize,
+    failures: Vec<Value>,
+    results: Vec<Value>,
+    compact: bool,
+) -> Value {
+    let all_ok = failures.is_empty();
+    if compact {
+        let mut out = json!({
+            "ok": all_ok,
+            "total": total,
+            "succeeded": succeeded,
+        });
+        if !all_ok {
+            out["failed"] = Value::Array(failures);
+        }
+        return out;
+    }
+    json!({
+        "ok": all_ok,
+        "total": total,
+        "succeeded": succeeded,
+        "results": results,
+    })
 }
 
 #[tool_router]
@@ -992,6 +1166,13 @@ impl AmiceServer {
                 "hint".to_string(),
                 json!("Target window is minimized; call display_window(action=\"unminimize\")."),
             );
+        } else if total == 0 {
+            let hint = if query.is_some() || role.is_some() {
+                "No elements matched query/role filters; omit query and role to list active window elements, or interact directly with the focused window."
+            } else {
+                "No AT-SPI elements exposed for this window; use display_screenshot (with crop/max_width) and display_click/display_drag."
+            };
+            res.insert("hint".to_string(), json!(hint));
         }
         Value::Object(res).to_string()
     }
@@ -1021,24 +1202,31 @@ impl AmiceServer {
         }
     }
 
-    #[tool(description = "Save a PNG screenshot of the display (includes cursor and active UI).")]
-    async fn display_screenshot(&self, Parameters(args): Parameters<DisplayScreenshotArgs>) -> String {
+    #[tool(description = "Save a PNG screenshot of the display (supports optional crop=[x,y,w,h], max_width downscaling, and inline_image=true).")]
+    async fn display_screenshot(&self, Parameters(args): Parameters<DisplayScreenshotArgs>) -> CallToolResult {
         let Some(sock) = active_socket() else {
-            return not_running_err("display_screenshot").to_string();
+            return CallToolResult::error(vec![ContentBlock::text(
+                not_running_err("display_screenshot").to_string(),
+            )]);
         };
         let target_path = if args.output_path.is_empty() {
             logs_dir().join("screenshot.png")
         } else {
             PathBuf::from(&args.output_path)
         };
-        match capture_png_file(&target_path, Some(sock.as_str())) {
-            Ok(size) => json!({
-                "ok": true,
-                "path": target_path.to_string_lossy().to_string(),
-                "size": size,
-            })
-            .to_string(),
-            Err(e) => json!({"ok": false, "error": format!("Screenshot failed: {e}")}).to_string(),
+        match capture_png_file_opts(&target_path, args.crop, args.max_width, Some(sock.as_str())) {
+            Ok(meta) => {
+                let mut blocks = vec![ContentBlock::text(meta.to_string())];
+                if args.inline_image {
+                    if let Ok(bytes) = fs::read(&target_path) {
+                        blocks.push(ContentBlock::image(B64.encode(bytes), "image/png"));
+                    }
+                }
+                CallToolResult::success(blocks)
+            }
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(
+                json!({"ok": false, "error": format!("Screenshot failed: {e}")}).to_string(),
+            )]),
         }
     }
 
@@ -1151,11 +1339,36 @@ impl AmiceServer {
         let Some(sock) = active_socket() else {
             return not_running_err("display_click").to_string();
         };
-        match pointer_click(&args.button, args.x, args.y, Some(sock.as_str())) {
+        match pointer_click_with(&args.button, args.x, args.y, true, Some(sock.as_str())) {
             Ok(()) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 json!({"ok": true, "clicked": [args.x, args.y], "button": args.button}).to_string()
             }
+            Err(e) => json!({"ok": false, "error": e}).to_string(),
+        }
+    }
+
+    #[tool(description = "Press, drag smoothly from (x1, y1) to (x2, y2), and release a mouse button (ideal for painting, sliders, selection, or window drags).")]
+    async fn display_drag(&self, Parameters(args): Parameters<DisplayDragArgs>) -> String {
+        let Some(sock) = active_socket() else {
+            return not_running_err("display_drag").to_string();
+        };
+        match pointer_drag(
+            &args.button,
+            args.x1,
+            args.y1,
+            args.x2,
+            args.y2,
+            args.steps,
+            true,
+            Some(sock.as_str()),
+        ) {
+            Ok(()) => json!({
+                "ok": true,
+                "dragged": [[args.x1, args.y1], [args.x2, args.y2]],
+                "button": args.button,
+            })
+            .to_string(),
             Err(e) => json!({"ok": false, "error": e}).to_string(),
         }
     }
@@ -1165,82 +1378,45 @@ impl AmiceServer {
         let Some(sock) = active_socket() else {
             return not_running_err("display_move").to_string();
         };
-        match pointer_move(args.x, args.y, Some(sock.as_str())) {
+        match pointer_move_with(args.x, args.y, true, Some(sock.as_str())) {
             Ok(()) => json!({"ok": true, "moved_to": [args.x, args.y]}).to_string(),
             Err(e) => json!({"ok": false, "error": e}).to_string(),
         }
     }
 
-    #[tool(description = "Run multiple UI steps in order ('click', 'move', 'type', 'key', 'wait', 'insta_click').")]
+    #[tool(description = "Run multiple UI steps in one call ('click', 'move', 'drag', 'stroke', 'clicks', 'down', 'up', 'type', 'key', 'wait', 'insta_click') with optional fast=true & compact=true.")]
     async fn display_batch(&self, Parameters(args): Parameters<DisplayBatchArgs>) -> String {
         let Some(sock) = active_socket() else {
             return not_running_err("display_batch").to_string();
         };
-        let mut results = Vec::with_capacity(args.steps.len());
-        for step in args.steps {
+        let glide = !args.fast;
+        let pause_ms = if args.fast { 10 } else { 40 };
+        let total = args.steps.len();
+        let mut results = Vec::with_capacity(if args.compact { 0 } else { total });
+        let mut failures = Vec::new();
+        let mut succeeded = 0usize;
+
+        for (idx, step) in args.steps.into_iter().enumerate() {
             let act = step.action.trim().to_ascii_lowercase();
-            match act.as_str() {
-                "click" => {
-                    let btn = step.button.as_deref().unwrap_or("left");
-                    let res = pointer_click(btn, step.x, step.y, Some(sock.as_str()));
-                    results.push(match res {
-                        Ok(()) => json!({"action": "click", "ok": true}),
-                        Err(e) => json!({"action": "click", "ok": false, "error": e}),
-                    });
+            let entry = self.exec_batch_step(&act, step, glide, &sock).await;
+            let is_ok = entry.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            if is_ok {
+                succeeded += 1;
+            } else {
+                let mut fail = entry.clone();
+                if let Some(obj) = fail.as_object_mut() {
+                    obj.insert("step".to_string(), json!(idx));
                 }
-                "move" => {
-                    let res = pointer_move(step.x.unwrap_or(0), step.y.unwrap_or(0), Some(sock.as_str()));
-                    results.push(match res {
-                        Ok(()) => json!({"action": "move", "ok": true}),
-                        Err(e) => json!({"action": "move", "ok": false, "error": e}),
-                    });
-                }
-                "type" => {
-                    let txt = step.text.as_deref().unwrap_or("");
-                    let res = keyboard_type_text(txt, Some(sock.as_str()));
-                    results.push(match res {
-                        Ok(()) => json!({"action": "type", "ok": true}),
-                        Err(e) => json!({"action": "type", "ok": false, "error": e}),
-                    });
-                }
-                "key" => {
-                    let combo = normalize_key_combo(step.combo.as_deref().unwrap_or(""));
-                    let res = keyboard_key_combo(&combo, Some(sock.as_str()));
-                    results.push(match res {
-                        Ok(()) => json!({"action": "key", "ok": true, "combo": combo}),
-                        Err(e) => json!({"action": "key", "ok": false, "error": e}),
-                    });
-                }
-                "wait" => {
-                    let secs = step.duration.unwrap_or(0.2).clamp(0.0, 10.0);
-                    tokio::time::sleep(Duration::from_secs_f64(secs)).await;
-                    results.push(json!({"action": "wait", "ok": true}));
-                }
-                "insta_click" => {
-                    let r = self
-                        .run_insta_click_inner(
-                            step.app.as_deref().unwrap_or(""),
-                            step.name.as_deref().unwrap_or(""),
-                            step.click_action.as_deref().unwrap_or("click"),
-                            step.text.as_deref().unwrap_or(""),
-                            false,
-                            0,
-                        )
-                        .await;
-                    results.push(json!({"action": "insta_click", "result": r}));
-                }
-                other => {
-                    results.push(json!({
-                        "action": other,
-                        "ok": false,
-                        "error": "Unknown step action",
-                        "hint": "Valid steps: click, move, type, key, wait, insta_click.",
-                    }));
-                }
+                failures.push(fail);
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !args.compact {
+                results.push(entry);
+            }
+            if idx + 1 < total {
+                tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+            }
         }
-        json!({"ok": true, "results": results}).to_string()
+        format_batch_reply(total, succeeded, failures, results, args.compact).to_string()
     }
 
     #[tool(description = "Inspect active display diagnostics: socket, compositor PID, debug protocol/ports, and open windows.")]
@@ -1353,5 +1529,21 @@ mod tests {
         assert_eq!(compact["exec"], json!("gnome-calculator"));
         assert!(compact.get("desktop_file").is_none());
         assert!(compact.get("icon").is_none());
+    }
+
+    #[test]
+    fn format_batch_reply_compacts_successes_and_surfaces_failures() {
+        let ok_compact = format_batch_reply(5, 5, vec![], vec![], true);
+        assert_eq!(ok_compact, json!({"ok": true, "total": 5, "succeeded": 5}));
+
+        let err_compact = format_batch_reply(
+            3,
+            2,
+            vec![json!({"step": 1, "action": "drag", "ok": false, "error": "boom"})],
+            vec![],
+            true,
+        );
+        assert_eq!(err_compact["ok"], json!(false));
+        assert_eq!(err_compact["failed"][0]["step"], json!(1));
     }
 }

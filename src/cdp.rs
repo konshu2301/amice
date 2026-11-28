@@ -507,7 +507,12 @@ impl CdpClient {
         }
     }
 
-    pub async fn evaluate(&self, script: &str, target_ws_url: Option<&str>) -> Result<Value, String> {
+    async fn cdp_command(
+        &self,
+        method: &str,
+        params: Value,
+        target_ws_url: Option<&str>,
+    ) -> Result<Value, String> {
         let ws_url = match target_ws_url {
             Some(u) => u.to_string(),
             None => {
@@ -530,12 +535,8 @@ impl CdpClient {
 
         let payload = json!({
             "id": 1,
-            "method": "Runtime.evaluate",
-            "params": {
-                "expression": script,
-                "returnByValue": true,
-                "awaitPromise": true,
-            }
+            "method": method,
+            "params": params,
         })
         .to_string();
 
@@ -552,19 +553,32 @@ impl CdpClient {
                 if data.get("id").and_then(Value::as_i64) == Some(1) {
                     let _ = ws.close(None).await;
                     if let Some(err) = data.get("error") {
-                        return Err(format!("CDP Runtime.evaluate error: {err}"));
+                        return Err(format!("CDP {method} error: {err}"));
                     }
-                    let val = data
-                        .get("result")
-                        .and_then(|r| r.get("result"))
-                        .and_then(|r| r.get("value"))
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    return Ok(val);
+                    return Ok(data.get("result").cloned().unwrap_or(Value::Null));
                 }
             }
         }
-        Err("CDP Runtime.evaluate timed out".to_string())
+        Err(format!("CDP {method} timed out"))
+    }
+
+    pub async fn evaluate(&self, script: &str, target_ws_url: Option<&str>) -> Result<Value, String> {
+        let res = self
+            .cdp_command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": script,
+                    "returnByValue": true,
+                    "awaitPromise": true,
+                }),
+                target_ws_url,
+            )
+            .await?;
+        Ok(res
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .cloned()
+            .unwrap_or(Value::Null))
     }
 
     pub async fn scroll_into_view(&self, element_id: i64) -> Option<[i32; 2]> {
@@ -589,9 +603,10 @@ impl CdpClient {
     }
 
     pub async fn navigate(&self, url: &str) -> bool {
-        let encoded = serde_json::to_string(url).unwrap_or_else(|_| "\"about:blank\"".to_string());
-        let script = format!("window.location.href = {encoded};");
-        self.evaluate(&script, None).await.is_ok()
+        self.cdp_command("Page.navigate", json!({"url": url}), None)
+            .await
+            .map(|r| r.get("errorText").and_then(Value::as_str).is_none())
+            .unwrap_or(false)
     }
 
     pub async fn dump_ui_tree(&self, include_colors: bool) -> Result<Vec<Value>, String> {

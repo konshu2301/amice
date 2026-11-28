@@ -78,12 +78,18 @@ fn spawn_helper(cmd: &mut Command, name: &str, settle_ms: u64) -> Result<u32, St
 /// Helpers started for a new desktop; stopped again unless the whole start succeeds.
 /// Each entry is `(pid, signal_whole_process_group)`.
 #[derive(Default)]
-struct Pending(Vec<(Option<i32>, bool)>);
+struct Pending {
+    pids: Vec<(Option<i32>, bool)>,
+    a11y_dir: Option<PathBuf>,
+}
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        for &(pid, group) in self.0.iter().rev() {
+        for &(pid, group) in self.pids.iter().rev() {
             if group { terminate_pg(pid) } else { terminate_pid(pid) }
+        }
+        if let Some(dir) = &self.a11y_dir {
+            let _ = fs::remove_dir_all(dir);
         }
     }
 }
@@ -112,6 +118,10 @@ fn session_env(
         env.insert("AMICE_PRIVATE_A11Y_ADDRESS".to_string(), a11y.to_string());
     }
     env.remove("DISPLAY");
+    // Never hand the host's accessibility bus to anything in the private desktop.
+    if !prepared.contains_key("AT_SPI_BUS_ADDRESS") {
+        env.remove("AT_SPI_BUS_ADDRESS");
+    }
     env
 }
 
@@ -150,9 +160,45 @@ fn cleanup_nested_sockets() {
     }
 }
 
-fn start_display_bus() -> Result<(String, i32), String> {
+fn a11y_launcher() -> PathBuf {
+    find_in_path("at-spi-bus-launcher")
+        .unwrap_or_else(|| PathBuf::from("/usr/libexec/at-spi-bus-launcher"))
+}
+
+/// Runtime dir of this desktop's own accessibility bus, plus the private D-Bus config.
+///
+/// at-spi-bus-launcher puts its socket at `$XDG_RUNTIME_DIR/at-spi/bus`; with the real
+/// runtime dir it would replace (and on exit delete) the host's. Only the launcher gets
+/// this dir, both when we start it and when the private bus activates `org.a11y.Bus`.
+fn prepare_a11y_dir() -> std::io::Result<PathBuf> {
+    let dir = runtime_dir().join("amice").join(format!("a11y-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let services = dir.join("services");
+    fs::create_dir_all(&services)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        services.join("org.a11y.Bus.service"),
+        format!(
+            "[D-BUS Service]\nName=org.a11y.Bus\nExec=/usr/bin/env \"XDG_RUNTIME_DIR={}\" \"{}\" --launch-immediately\n",
+            dir.display(),
+            a11y_launcher().display()
+        ),
+    )?;
+    // The first service dir that knows a name wins, so ours goes before the standard ones.
+    fs::write(
+        dir.join("bus.conf"),
+        format!(
+            "<busconfig>\n  <servicedir>{}</servicedir>\n  <include>/usr/share/dbus-1/session.conf</include>\n</busconfig>\n",
+            services.display()
+        ),
+    )?;
+    Ok(dir)
+}
+
+fn start_display_bus(a11y_dir: &std::path::Path) -> Result<(String, i32), String> {
     let mut cmd = Command::new("dbus-daemon");
-    cmd.args(["--session", "--fork", "--print-address=1", "--print-pid=1"]);
+    cmd.arg(format!("--config-file={}", a11y_dir.join("bus.conf").display()));
+    cmd.args(["--fork", "--print-address=1", "--print-pid=1"]);
     cmd.env("LANG", resolve_utf8_lang());
     cmd.env_remove("DISPLAY");
     cmd.env_remove("WAYLAND_DISPLAY");
@@ -219,22 +265,26 @@ fn start_notifier(bus_address: &str, log_path: &std::path::Path) -> Result<Value
     }))
 }
 
-fn start_display_a11y(bus_address: &str) -> Value {
-    let a11y_bin = find_in_path("at-spi-bus-launcher")
-        .unwrap_or_else(|| PathBuf::from("/usr/libexec/at-spi-bus-launcher"));
+fn start_display_a11y(bus_address: &str, a11y_dir: &std::path::Path) -> Value {
+    let a11y_bin = a11y_launcher();
+    let dir = a11y_dir.to_string_lossy().to_string();
+    let none = json!({"pid": Value::Null, "address": Value::Null, "dir": dir});
     if !a11y_bin.exists() {
-        return json!({"pid": Value::Null, "address": Value::Null});
+        return none;
     }
 
     let Ok(child) = detached(
         Command::new(&a11y_bin)
             .arg("--launch-immediately")
-            .env("DBUS_SESSION_BUS_ADDRESS", bus_address),
+            .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
+            .env("XDG_RUNTIME_DIR", a11y_dir)
+            .env_remove("DISPLAY")
+            .env_remove("AT_SPI_BUS_ADDRESS"),
     )
     .stdout(Stdio::null())
     .stderr(Stdio::null())
     .spawn() else {
-        return json!({"pid": Value::Null, "address": Value::Null});
+        return none;
     };
 
     let mut real_bus: Option<String> = None;
@@ -267,6 +317,7 @@ fn start_display_a11y(bus_address: &str) -> Value {
     json!({
         "pid": child.id(),
         "address": real_bus,
+        "dir": dir,
     })
 }
 
@@ -465,27 +516,32 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>) -> Value {
 
     let existing_socks = existing_wayland_sockets();
     let mut pending = Pending::default();
-    let (bus_addr, bus_pid) = match start_display_bus() {
+    let a11y_dir = match prepare_a11y_dir() {
+        Ok(d) => d,
+        Err(e) => return json!({"ok": false, "error": format!("accessibility dir failed: {e}")}),
+    };
+    pending.a11y_dir = Some(a11y_dir.clone());
+    let (bus_addr, bus_pid) = match start_display_bus(&a11y_dir) {
         Ok(b) => b,
         Err(e) => return json!({"ok": false, "error": e}),
     };
-    pending.0.push((Some(bus_pid), false));
+    pending.pids.push((Some(bus_pid), false));
     let pid_of = |info: &Value| info["pid"].as_i64().map(|p| p as i32);
 
     let keyring_info = match start_keyring(&bus_addr) {
         Ok(k) => k,
         Err(e) => return json!({"ok": false, "error": e}),
     };
-    pending.0.push((pid_of(&keyring_info), true));
+    pending.pids.push((pid_of(&keyring_info), true));
 
     let notify_info = match start_notifier(&bus_addr, &logs_dir().join("notifications.jsonl")) {
         Ok(n) => n,
         Err(e) => return json!({"ok": false, "error": e}),
     };
-    pending.0.push((pid_of(&notify_info), true));
+    pending.pids.push((pid_of(&notify_info), true));
 
-    let a11y_info = start_display_a11y(&bus_addr);
-    pending.0.push((pid_of(&a11y_info), false));
+    let a11y_info = start_display_a11y(&bus_addr, &a11y_dir);
+    pending.pids.push((pid_of(&a11y_info), false));
     let a11y_addr = a11y_info.get("address").and_then(Value::as_str);
 
     let host_bus = resolve_host_dbus_address(None);
@@ -561,7 +617,8 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>) -> Value {
         return json!({"ok": false, "error": format!("Could not detect active Wayland socket for {comp_name}")});
     };
 
-    pending.0.clear();
+    pending.pids.clear();
+    pending.a11y_dir = None;
     update_bus_activation_env(&bus_addr, &sock, a11y_addr);
 
     let comp_pid = child.id();
@@ -670,6 +727,12 @@ pub fn stop() -> Value {
             terminate_pg(pid(&data["notifier"]["pid"]));
             terminate_pg(pid(&data["keyring"]["pid"]));
             terminate_pid(pid(&data["bus"]["pid"]));
+            if let Some(dir) = data["a11y"]["dir"].as_str().map(std::path::Path::new) {
+                let ours = dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with("a11y-"));
+                if ours && dir.starts_with(runtime_dir().join("amice")) {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
         }
     }
 

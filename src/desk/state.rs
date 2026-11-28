@@ -729,6 +729,16 @@ impl DeskState {
         occluded: bool,
     ) -> Value {
         let (title, app_id) = Self::window_meta(mw);
+        let pid = mw
+            .window
+            .wl_surface()
+            .and_then(|s| s.client())
+            .and_then(|c| c.get_credentials(&self.dh).ok())
+            .map(|c| c.pid);
+        // Accessibility coordinates start at the surface corner, which lies outside the
+        // window geometry by the client-drawn shadow.
+        let geo_loc = mw.window.geometry().loc;
+        let surface_origin = [bbox.loc.x - geo_loc.x, bbox.loc.y - geo_loc.y];
         let decorated = mw.has_ssd && !mw.minimized && !mw.maximized && !mw.fullscreen;
         let controls: Vec<Value> = decorated
             .then(|| SsdRenderer::controls(bbox.loc, client_size))
@@ -744,6 +754,8 @@ impl DeskState {
         json!({
             "id": mw.id,
             "app_id": app_id,
+            "pid": pid,
+            "surface_origin": surface_origin,
             "title": title,
             "bbox": rect_json(bbox),
             "frame_bbox": rect_json(frame_bbox),

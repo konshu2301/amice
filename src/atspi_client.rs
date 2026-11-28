@@ -18,6 +18,9 @@ const INTERACTIVE_ROLES: &[&str] = &[
     "check box",
     "entry",
     "password text",
+    "text box",
+    "switch",
+    "terminal",
     "text",
     "paragraph",
     "heading",
@@ -40,52 +43,22 @@ const INTERACTIVE_ROLES: &[&str] = &[
     "alert",
 ];
 
-pub fn resolve_atspi_bus_address(explicit: Option<&str>) -> String {
-    if let Some(e) = explicit {
-        if !e.is_empty() {
-            return e.to_string();
-        }
+/// The accessibility bus to read: only ever the private desktop's own one. There is no
+/// fallback to the host's bus, which would expose the user's real applications.
+pub fn resolve_atspi_bus_address(explicit: Option<&str>) -> Option<String> {
+    if let Some(e) = explicit.filter(|e| !e.is_empty()) {
+        return Some(e.to_string());
     }
     let st = display_status();
-    if st.get("running").and_then(Value::as_bool) == Some(true) {
-        let metas = st.get("meta").and_then(Value::as_array);
-        let latest = metas.and_then(|arr| arr.last());
-        let is_confined = latest
-            .map(|m| {
-                m.get("is_snap").and_then(Value::as_bool).unwrap_or(false)
-                    || m.get("is_flatpak").and_then(Value::as_bool).unwrap_or(false)
-            })
-            .unwrap_or(false);
-        let private_a11y = st
-            .get("a11y")
-            .and_then(|a| a.get("address"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        if !is_confined {
-            if let Some(addr) = private_a11y {
-                return addr.to_string();
-            }
-        }
+    if st.get("running").and_then(Value::as_bool) != Some(true) {
+        return None;
     }
-    if let Ok(env_addr) = std::env::var("AT_SPI_BUS_ADDRESS") {
-        if !env_addr.is_empty() {
-            return env_addr;
-        }
-    }
-    let uid = nix::unistd::getuid();
-    for cand in [
-        format!("/run/user/{uid}/at-spi/bus_0"),
-        format!("/run/user/{uid}/at-spi/bus"),
-    ] {
-        if std::path::Path::new(&cand).exists() {
-            return format!("unix:path={cand}");
-        }
-    }
-    format!("unix:path=/run/user/{uid}/at-spi/bus_0")
+    st["a11y"]["address"].as_str().filter(|s| !s.is_empty()).map(ToString::to_string)
 }
 
 async fn connect_atspi(bus_address: Option<&str>) -> Result<AccessibilityConnection, String> {
-    let addr_str = resolve_atspi_bus_address(bus_address);
+    let addr_str = resolve_atspi_bus_address(bus_address)
+        .ok_or_else(|| "The private desktop has no accessibility bus".to_string())?;
     let addr: zbus::Address = addr_str
         .parse()
         .map_err(|e| format!("Invalid AT-SPI address '{addr_str}': {e}"))?;
@@ -147,6 +120,73 @@ async fn get_states(node: &AccessibleProxy<'_>) -> Vec<String> {
         .filter(|&&(flag, _)| st_set.contains(flag))
         .map(|&(_, label)| label.to_string())
         .collect()
+}
+
+fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn lineage(pid: u32) -> Vec<u32> {
+    let mut chain = vec![pid];
+    let mut cur = pid;
+    for _ in 0..8 {
+        match parent_pid(cur) {
+            Some(p) if p > 1 => {
+                chain.push(p);
+                cur = p;
+            }
+            _ => break,
+        }
+    }
+    chain
+}
+
+/// Same process, or one is an ancestor of the other (launcher scripts, wrappers).
+pub fn pids_related(a: u32, b: u32) -> bool {
+    a == b || lineage(a).contains(&b) || lineage(b).contains(&a)
+}
+
+async fn app_pid(dbus: &zbus::fdo::DBusProxy<'_>, app: &AccessibleProxy<'_>) -> Option<u32> {
+    dbus.get_connection_unix_process_id(app.inner().destination().clone())
+        .await
+        .ok()
+}
+
+async fn find_application_by_pid<'a>(
+    root: &AccessibleProxy<'a>,
+    conn: &'a zbus::Connection,
+    pid: u32,
+) -> Option<AccessibleProxy<'a>> {
+    let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+    let mut related = None;
+    for aref in root.get_children().await.ok()? {
+        if aref.is_null() {
+            continue;
+        }
+        let Ok(app) = aref.into_accessible_proxy(conn).await else {
+            continue;
+        };
+        let Some(p) = app_pid(&dbus, &app).await else {
+            continue;
+        };
+        if p == pid {
+            return Some(app);
+        }
+        if related.is_none() && pids_related(p, pid) {
+            related = Some(app);
+        }
+    }
+    related
+}
+
+/// Process id of the accessibility application whose name matches `app_name`.
+pub async fn application_pid(app_name: &str, bus_address: Option<&str>) -> Option<u32> {
+    let conn = connect_atspi(bus_address).await.ok()?;
+    let root = desktop_proxy(&conn).await.ok()?;
+    let app = find_application(&root, conn.connection(), app_name).await?;
+    let dbus = zbus::fdo::DBusProxy::new(conn.connection()).await.ok()?;
+    app_pid(&dbus, &app).await
 }
 
 async fn find_application<'a>(
@@ -273,15 +313,17 @@ fn walk_node<'a>(
 
 pub async fn dump_ui_tree(
     app_name: Option<&str>,
+    pid: Option<u32>,
     interactive_only: bool,
     max_depth: usize,
     bus_address: Option<&str>,
 ) -> Vec<Value> {
-    dump_ui_tree_capped(app_name, interactive_only, max_depth, 200, bus_address).await
+    dump_ui_tree_capped(app_name, pid, interactive_only, max_depth, 200, bus_address).await
 }
 
 pub async fn dump_ui_tree_capped(
     app_name: Option<&str>,
+    pid: Option<u32>,
     interactive_only: bool,
     max_depth: usize,
     max_nodes: usize,
@@ -294,16 +336,20 @@ pub async fn dump_ui_tree_capped(
         return Vec::new();
     };
 
-    let target_app = if let Some(pat) = app_name.filter(|s| !s.is_empty()) {
-        find_application(&root, conn.connection(), pat).await
-    } else {
-        None
+    let mut target_app = match pid {
+        Some(p) => find_application_by_pid(&root, conn.connection(), p).await,
+        None => None,
     };
+    if target_app.is_none() {
+        if let Some(pat) = app_name.filter(|s| !s.is_empty()) {
+            target_app = find_application(&root, conn.connection(), pat).await;
+        }
+    }
 
     let app = match target_app {
         Some(a) => a,
         None => {
-            if app_name.is_some_and(|s| !s.is_empty()) {
+            if pid.is_some() || app_name.is_some_and(|s| !s.is_empty()) {
                 return Vec::new();
             }
             let Ok(children) = root.get_children().await else {
@@ -335,6 +381,17 @@ pub async fn dump_ui_tree_capped(
     let Ok(wins) = app.get_children().await else {
         return Vec::new();
     };
+    // GTK4 reports positions from the window geometry; other toolkits from the whole surface.
+    let geometry_based = match app.proxies().await {
+        Ok(p) => match p.application().await {
+            Ok(a) => {
+                let name = a.toolkit_name().await.unwrap_or_default().to_lowercase();
+                name.contains("gtk") && a.version().await.unwrap_or_default().starts_with('4')
+            }
+            Err(_) => false,
+        },
+        Err(_) => false,
+    };
     let mut results = Vec::new();
     for wref in wins {
         if results.len() >= max_nodes {
@@ -344,6 +401,8 @@ pub async fn dump_ui_tree_capped(
             continue;
         }
         if let Ok(win) = wref.into_accessible_proxy(conn.connection()).await {
+            let first = results.len();
+            let frame = win.name().await.unwrap_or_default();
             walk_node(
                 win,
                 conn.connection(),
@@ -354,6 +413,13 @@ pub async fn dump_ui_tree_capped(
                 &mut results,
             )
             .await;
+            // Remember which window each element belongs to; the caller offsets per window.
+            for item in &mut results[first..] {
+                item["window"] = json!(frame);
+                if geometry_based {
+                    item["geometry_based"] = json!(true);
+                }
+            }
         }
     }
     results
@@ -363,9 +429,10 @@ pub async fn find_elements(
     query: &str,
     role: Option<&str>,
     app_name: Option<&str>,
+    pid: Option<u32>,
     bus_address: Option<&str>,
 ) -> Vec<Value> {
-    let elements = dump_ui_tree(app_name, true, 50, bus_address).await;
+    let elements = dump_ui_tree(app_name, pid, true, 50, bus_address).await;
     let q = query.trim().to_lowercase();
     let role_filter = role.map(|r| r.to_lowercase());
 

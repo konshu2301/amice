@@ -863,8 +863,6 @@ pub fn prepare_command(
         })
         .unwrap_or_default();
 
-    let uid = nix::unistd::getuid();
-    let host_a11y = format!("unix:path=/run/user/{uid}/at-spi/bus_0");
     let resolved_private_a11y = private_a11y
         .map(ToString::to_string)
         .or_else(|| std::env::var("AMICE_PRIVATE_A11Y_ADDRESS").ok())
@@ -876,12 +874,6 @@ pub fn prepare_command(
                 .map(ToString::to_string)
         })
         .unwrap_or_default();
-
-    let a11y_addr = if is_snap || is_flatpak || resolved_private_a11y.is_empty() {
-        host_a11y
-    } else {
-        resolved_private_a11y
-    };
 
     let sdir = storage_dir();
     let mut env = HashMap::from([
@@ -905,8 +897,10 @@ pub fn prepare_command(
         ("QT_ACCESSIBILITY".to_string(), "1".to_string()),
         ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON".to_string(), "1".to_string()),
         ("NO_AT_BRIDGE".to_string(), "0".to_string()),
-        ("AT_SPI_BUS_ADDRESS".to_string(), a11y_addr),
     ]);
+    if !resolved_private_a11y.is_empty() {
+        env.insert("AT_SPI_BUS_ADDRESS".to_string(), resolved_private_a11y);
+    }
 
     // Draw the virtual pointer (and every app's cursor) as the amice pointer.
     if let Some(cdir) = crate::paths::ensure_cursor_theme() {

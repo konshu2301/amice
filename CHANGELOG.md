@@ -3,11 +3,21 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [0.4.0] - 2026-11-27
+## [0.4.0] - 2026-11-28
+
+### Added
+- **Agent Control Lock & Perimeter Gradient**: Added `display_control` (`take`, `release`, `status`), transient auto-lease gating, host input restriction while automated, and the liquid-glass perimeter overlay (`assets/liquid_glass_frame.svg`) paired with `assets/wallpaper.jpg` and green `assets/amice_pointer.svg`.
+- **Small-Model-Tuned MCP Server (`src/mcp_server.rs`)**: Added parameter descriptions on every tool field, forgiving action/key/URL aliases, automatic window & CDP readiness waits inside `display_launch`, `submit` support and missing-element recovery suggestions in `display_insta_click`, compact app/element payloads (`in_viewport_only=true`, `limit=30` defaults, `role` filtering), and removed redundant `display_search_apps`.
 
 ### Changed
-- Completed pure-Rust workspace consolidation: retired legacy Python modules (`window/`, `input/`, `inspector/`, `mcp/`), C helpers (`bin/amice-toplevel`, `window/src/amice_toplevel.c`), `bin/wlrctl`, and `labwc` patches/binaries.
-- Moved runtime pointer & wallpaper assets to `assets/` and updated `bin/amice-mcp`, `native/`, and `desk/` (`Cargo.toml` versions aligned to `0.4.0`) to resolve `assets/` and build both `bin/amice` and `bin/amice-desk` cleanly without Python dependencies.
+- **Unified Single-Crate Binary**: Merged `desk/` and `native/` into one Rust crate (`Cargo.toml` -> `bin/amice` with `amice desk` subcommand) and unified desktop app metadata around a single `DesktopEntry` model and `serde_json`.
+- **Direct Compositor Control Plane**: Retired redundant Wayland protocol clients (`wayland.rs`, `hud.rs`, 6 crates), `labwc`/`cage` fallbacks, duplicate XDG `.desktop` scanning, and per-window AT-SPI tree walks by routing input, window ops, app queries, in-memory key HUD cards, and raw framebuffer pixel sampling directly over `amice-desk`'s `ctl-<socket>.sock` & `desk-<socket>.json`.
+- **Previous Consolidation**: Retired legacy Python modules (`window/`, `input/`, `inspector/`, `mcp/`), C helpers (`bin/amice-toplevel`, `window/src/amice_toplevel.c`), `bin/wlrctl`, and `labwc` patches/binaries.
+
+### Fixed
+- Restored full US `wl_keyboard::keymap` to focused Wayland clients after temporary Unicode XKB keymap injection (`inject_unicode_chars`), fixing lost spaces/ASCII characters in mixed strings.
+- Switched browser tab navigation (`display_tabs(action="navigate")`) to CDP `Page.navigate` so `data:` and cross-origin URLs load reliably from privileged `chrome://newtab/` pages.
+- Honored client-side decoration requests in `XdgDecorationHandler` while keeping server-side decorations for non-CSD clients.
 
 ## [0.3.9] - 2026-11-27
 

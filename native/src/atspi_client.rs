@@ -1,12 +1,10 @@
-use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 
-use atspi::{CoordType, ObjectRefOwned, State};
+use atspi::{CoordType, State};
 use atspi::connection::AccessibilityConnection;
 use atspi::proxy::accessible::{AccessibleProxy, ObjectRefExt};
 use atspi::proxy::proxy_ext::ProxyExt;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zbus::proxy::CacheProperties;
 
@@ -41,16 +39,6 @@ const INTERACTIVE_ROLES: &[&str] = &[
     "dialog",
     "alert",
 ];
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AtspiFrameInfo {
-    pub app_name: String,
-    pub title: String,
-    pub bbox: [i32; 4],
-    pub size: [i32; 2],
-    pub states: Vec<String>,
-    pub has_ssd: bool,
-}
 
 pub fn resolve_atspi_bus_address(explicit: Option<&str>) -> String {
     if let Some(e) = explicit {
@@ -156,107 +144,9 @@ async fn get_states(node: &AccessibleProxy<'_>) -> Vec<String> {
     ];
     checks
         .iter()
-        .filter_map(|&(flag, label)| st_set.contains(flag).then(|| label.to_string()))
+        .filter(|&&(flag, _)| st_set.contains(flag))
+        .map(|&(_, label)| label.to_string())
         .collect()
-}
-
-async fn has_csd_header(win_node: &AccessibleProxy<'_>, conn: &zbus::Connection) -> bool {
-    let mut queue: VecDeque<ObjectRefOwned> = VecDeque::new();
-    if let Ok(children) = win_node.get_children().await {
-        queue.extend(children);
-    }
-    let mut seen = 0usize;
-    for _ in 0..18 {
-        if queue.is_empty() || seen >= 2000 {
-            break;
-        }
-        let level_len = queue.len();
-        for _ in 0..level_len {
-            let Some(obj_ref) = queue.pop_front() else {
-                break;
-            };
-            seen += 1;
-            if seen >= 2000 {
-                break;
-            }
-            if obj_ref.is_null() {
-                continue;
-            }
-            let Ok(child) = obj_ref.into_accessible_proxy(conn).await else {
-                continue;
-            };
-            let role = child
-                .get_role_name()
-                .await
-                .unwrap_or_default()
-                .trim()
-                .to_lowercase();
-            let name = child.name().await.unwrap_or_default().trim().to_lowercase();
-            if matches!(role.as_str(), "header bar" | "title bar" | "page tab list") {
-                return true;
-            }
-            if matches!(role.as_str(), "push button" | "button")
-                && matches!(name.as_str(), "minimize" | "maximize" | "restore" | "close")
-            {
-                return true;
-            }
-            if let Ok(grandchildren) = child.get_children().await {
-                queue.extend(grandchildren);
-            }
-        }
-    }
-    false
-}
-
-pub async fn list_window_frames(bus_address: Option<&str>) -> Vec<AtspiFrameInfo> {
-    let Ok(conn) = connect_atspi(bus_address).await else {
-        return Vec::new();
-    };
-    let Ok(root) = desktop_proxy(&conn).await else {
-        return Vec::new();
-    };
-    let Ok(app_refs) = root.get_children().await else {
-        return Vec::new();
-    };
-
-    let mut frames = Vec::new();
-    for app_ref in app_refs {
-        if app_ref.is_null() {
-            continue;
-        }
-        let Ok(app_proxy) = app_ref.into_accessible_proxy(conn.connection()).await else {
-            continue;
-        };
-        let app_name = app_proxy.name().await.unwrap_or_default();
-        let Ok(win_refs) = app_proxy.get_children().await else {
-            continue;
-        };
-        for wref in win_refs {
-            if wref.is_null() {
-                continue;
-            }
-            let Ok(win) = wref.into_accessible_proxy(conn.connection()).await else {
-                continue;
-            };
-            let title = win.name().await.unwrap_or_default();
-            let bbox = get_bbox(&win).await;
-            let raw_states = get_states(&win).await;
-            let states: Vec<String> = raw_states
-                .into_iter()
-                .map(|s| s.to_lowercase())
-                .collect();
-            let has_csd = has_csd_header(&win, conn.connection()).await;
-            frames.push(AtspiFrameInfo {
-                app_name: app_name.clone(),
-                title,
-                bbox,
-                size: [bbox[2], bbox[3]],
-                states,
-                has_ssd: !has_csd,
-            });
-        }
-    }
-    frames
 }
 
 async fn find_application<'a>(

@@ -2,11 +2,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
-use crate::atspi_client::{AtspiFrameInfo, list_window_frames};
 use crate::display::status as display_status;
-use crate::wayland::{ToplevelInfo, ToplevelSnapshot, toplevel_ctl};
-
-pub const LABWC_TITLEBAR_HEIGHT: i32 = 26;
 
 const VENDOR_TOKENS: &[&str] = &[
     "org", "com", "net", "io", "gnome", "kde", "xfce", "gtk", "app", "desktop", "snap",
@@ -37,12 +33,12 @@ fn split_tokens(s: &str, seps: &[char]) -> Vec<String> {
         .collect()
 }
 
-fn match_meta_for_window(win: &ToplevelInfo, metas: &[Value]) -> Value {
+fn match_meta_for_window(app_id_raw: &str, title_raw: &str, metas: &[Value]) -> Value {
     if metas.is_empty() {
         return json!({});
     }
-    let app_id = win.app_id.to_lowercase();
-    let title = win.title.to_lowercase();
+    let app_id = app_id_raw.to_lowercase();
+    let title = title_raw.to_lowercase();
     let id_tokens: HashSet<String> = split_tokens(&app_id, &['-', '_', '.']).into_iter().collect();
     let title_tokens: HashSet<String> =
         split_tokens(&title, &[' ', '\t', '-', '_', '.', ':']).into_iter().collect();
@@ -81,81 +77,14 @@ fn match_meta_for_window(win: &ToplevelInfo, metas: &[Value]) -> Value {
     best_meta
 }
 
-fn match_atspi_frame<'a>(
-    win: &ToplevelInfo,
-    meta_app: &str,
-    frames: &'a [AtspiFrameInfo],
-) -> Option<&'a AtspiFrameInfo> {
-    if frames.is_empty() {
-        return None;
-    }
-    let title = win.title.to_lowercase();
-    let app_id = win.app_id.to_lowercase();
-    let meta_app_l = meta_app.to_lowercase();
+fn enrich_desk_window(raw: &Value, metas: &[Value]) -> Value {
+    let app_id = raw.get("app_id").and_then(Value::as_str).unwrap_or("");
+    let title = raw.get("title").and_then(Value::as_str).unwrap_or("");
+    let meta = match_meta_for_window(app_id, title, metas);
 
-    for fr in frames {
-        if !title.is_empty() && fr.title.to_lowercase() == title {
-            return Some(fr);
-        }
-    }
-    for fr in frames {
-        let ftitle = fr.title.to_lowercase();
-        let fapp = fr.app_name.to_lowercase();
-        if !title.is_empty() && !ftitle.is_empty() && (title.contains(&ftitle) || ftitle.contains(&title)) {
-            return Some(fr);
-        }
-        if !meta_app_l.is_empty()
-            && !fapp.is_empty()
-            && (fapp.contains(&meta_app_l) || meta_app_l.contains(&fapp))
-        {
-            return Some(fr);
-        }
-        if !app_id.is_empty() && !fapp.is_empty() && (app_id.contains(&fapp) || fapp.contains(&app_id)) {
-            return Some(fr);
-        }
-    }
-    None
-}
-
-pub fn estimate_window_bbox(
-    minimized: bool,
-    maximized: bool,
-    fullscreen: bool,
-    output_size: (i32, i32),
-    client_size: Option<[i32; 2]>,
-    has_ssd: bool,
-) -> [i32; 4] {
-    let out_w = if output_size.0 > 0 { output_size.0 } else { 1280 };
-    let out_h = if output_size.1 > 0 { output_size.1 } else { 720 };
-
-    if minimized {
-        return [0, 0, 0, 0];
-    }
-    if maximized || fullscreen {
-        return [0, 0, out_w, out_h];
-    }
-    if let Some([cw, ch]) = client_size {
-        if cw > 0 && ch > 0 && (cw < out_w || ch < out_h) {
-            let ox = ((out_w - cw) / 2).max(0);
-            let ssd_offset = if has_ssd { LABWC_TITLEBAR_HEIGHT } else { 0 };
-            let oy = ((out_h - ch + ssd_offset) / 2).max(0);
-            return [ox, oy, cw, ch];
-        }
-    }
-    [0, 0, out_w, out_h]
-}
-
-fn enrich_window(
-    raw: &ToplevelInfo,
-    metas: &[Value],
-    frames: &[AtspiFrameInfo],
-    output_size: (i32, i32),
-) -> Value {
-    let meta = match_meta_for_window(raw, metas);
-    let raw_app_id = &raw.app_id;
-    let fallback_app = match raw_app_id.split_once('_') {
+    let fallback_app = match app_id.split_once('_') {
         Some((a, b)) if a == b && !a.is_empty() => a.to_string(),
-        _ => raw_app_id.clone(),
+        _ => app_id.to_string(),
     };
     let app = meta
         .get("app")
@@ -163,44 +92,33 @@ fn enrich_window(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or_else(|| (!fallback_app.is_empty()).then_some(fallback_app))
-        .or_else(|| (!raw.title.is_empty()).then(|| raw.title.clone()))
+        .or_else(|| (!title.is_empty()).then(|| title.to_string()))
         .unwrap_or_else(|| "app".to_string());
 
-    let frame = match_atspi_frame(raw, &app, frames);
-    let client_size = frame.map(|f| f.size);
-    let has_ssd = frame.map(|f| f.has_ssd).unwrap_or(false);
-    let bbox = estimate_window_bbox(
-        raw.minimized,
-        raw.maximized,
-        raw.fullscreen,
-        output_size,
-        client_size,
-        has_ssd,
+    let minimized = raw.get("minimized").and_then(Value::as_bool).unwrap_or(false);
+    let mut obj = raw.as_object().cloned().unwrap_or_default();
+    obj.insert("app".to_string(), json!(app));
+    obj.insert("visible".to_string(), json!(!minimized));
+    obj.insert(
+        "runtime".to_string(),
+        meta.get("runtime").cloned().unwrap_or(Value::Null),
     );
-
-    json!({
-        "id": raw.id,
-        "app_id": raw.app_id,
-        "title": raw.title,
-        "maximized": raw.maximized,
-        "minimized": raw.minimized,
-        "activated": raw.activated,
-        "fullscreen": raw.fullscreen,
-        "parent_id": raw.parent_id,
-        "app": app,
-        "runtime": meta.get("runtime").cloned().unwrap_or(Value::Null),
-        "debug_protocol": meta.get("debug_protocol").cloned().unwrap_or(Value::Null),
-        "debug_port": meta.get("debug_port").cloned().unwrap_or(Value::Null),
-        "profile_dir": meta.get("profile_dir").cloned().unwrap_or(Value::Null),
-        "client_size": client_size,
-        "has_ssd": has_ssd,
-        "visible": !raw.minimized,
-        "bbox": bbox,
-        "occluded": false,
-    })
+    obj.insert(
+        "debug_protocol".to_string(),
+        meta.get("debug_protocol").cloned().unwrap_or(Value::Null),
+    );
+    obj.insert(
+        "debug_port".to_string(),
+        meta.get("debug_port").cloned().unwrap_or(Value::Null),
+    );
+    obj.insert(
+        "profile_dir".to_string(),
+        meta.get("profile_dir").cloned().unwrap_or(Value::Null),
+    );
+    Value::Object(obj)
 }
 
-pub async fn list_windows_async(wayland_socket: Option<&str>, include_atspi: bool) -> Value {
+pub async fn list_windows_async(wayland_socket: Option<&str>) -> Value {
     let st = display_status();
     if st.get("running").and_then(Value::as_bool) != Some(true) {
         return json!({
@@ -212,11 +130,6 @@ pub async fn list_windows_async(wayland_socket: Option<&str>, include_atspi: boo
         });
     }
 
-    let compositor = st
-        .get("compositor")
-        .and_then(Value::as_str)
-        .unwrap_or("cage")
-        .to_string();
     let metas = st
         .get("meta")
         .and_then(Value::as_array)
@@ -226,106 +139,34 @@ pub async fn list_windows_async(wayland_socket: Option<&str>, include_atspi: boo
         .map(ToString::to_string)
         .or_else(|| st.get("socket").and_then(Value::as_str).map(ToString::to_string));
 
-    let res: ToplevelSnapshot = toplevel_ctl("list", "", sock.as_deref());
-    if !res.supported || !res.ok {
-        let frames = if include_atspi {
-            list_window_frames(None).await
-        } else {
-            Vec::new()
-        };
-        let multi_frames = frames.len() > 1;
-        let fallback_wins: Vec<Value> = frames
-            .into_iter()
-            .enumerate()
-            .map(|(idx, fr)| {
-                let activated = fr.states.iter().any(|s| s == "active");
-                json!({
-                    "id": idx,
-                    "app_id": fr.app_name,
-                    "title": fr.title,
-                    "app": fr.app_name,
-                    "maximized": true,
-                    "minimized": false,
-                    "activated": activated,
-                    "fullscreen": false,
-                    "visible": true,
-                    "occluded": !activated && multi_frames,
-                    "bbox": fr.bbox,
-                    "client_size": fr.size,
-                })
-            })
-            .collect();
-        let active_win = fallback_wins
-            .iter()
-            .find(|w| w.get("activated").and_then(Value::as_bool) == Some(true))
-            .cloned();
-        let count = fallback_wins.len();
+    let Some(dstate) = crate::desk::state(sock.as_deref()) else {
         return json!({
-            "ok": true,
+            "ok": false,
             "running": true,
-            "compositor": compositor,
-            "multiwindow_supported": false,
-            "warning": res.error.unwrap_or_else(|| "Compositor does not support foreign toplevel management".to_string()),
-            "output": {"width": 1280, "height": 720},
-            "count": count,
-            "minimized_count": 0,
-            "maximized_count": count,
-            "active_window": active_win,
-            "windows": fallback_wins,
+            "compositor": "amice-desk",
+            "multiwindow_supported": true,
+            "error": "Failed reading amice-desk state",
+            "windows": [],
         });
-    }
-
-    let out_w = res
-        .outputs
-        .first()
-        .map(|o| o.width)
-        .filter(|&w| w > 0)
-        .unwrap_or(1280);
-    let out_h = res
-        .outputs
-        .first()
-        .map(|o| o.height)
-        .filter(|&h| h > 0)
-        .unwrap_or(720);
-
-    let frames = if include_atspi {
-        list_window_frames(None).await
-    } else {
-        Vec::new()
     };
 
-    let mut windows: Vec<Value> = res
-        .windows
+    let out_w = dstate["output"]["width"].as_i64().unwrap_or(1280);
+    let out_h = dstate["output"]["height"].as_i64().unwrap_or(720);
+    let raw_wins = dstate
+        .get("windows")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let windows: Vec<Value> = raw_wins
         .iter()
-        .map(|raw| enrich_window(raw, &metas, &frames, (out_w, out_h)))
+        .map(|raw| enrich_desk_window(raw, &metas))
         .collect();
 
-    if compositor == "amice-desk" {
-        if let Some(state) = crate::desk::state(sock.as_deref()) {
-            crate::desk::apply_geometry(&mut windows, &state);
-        }
-    }
-
-    let active_idx = windows
+    let active_win = windows
         .iter()
-        .position(|w| w.get("activated").and_then(Value::as_bool) == Some(true));
-    let active_covers_screen = active_idx
-        .map(|idx| {
-            let aw = &windows[idx];
-            aw.get("maximized").and_then(Value::as_bool).unwrap_or(false)
-                || aw.get("fullscreen").and_then(Value::as_bool).unwrap_or(false)
-        })
-        .unwrap_or(false);
-
-    for w in &mut windows {
-        let min = w.get("minimized").and_then(Value::as_bool).unwrap_or(false);
-        let act = w.get("activated").and_then(Value::as_bool).unwrap_or(false);
-        if let Some(obj) = w.as_object_mut() {
-            obj.insert("occluded".to_string(), json!(!min && !act && active_covers_screen));
-        }
-    }
-
-    let active_win = active_idx.map(|i| windows[i].clone());
+        .find(|w| w.get("activated").and_then(Value::as_bool) == Some(true))
+        .cloned();
     let minimized_count = windows
         .iter()
         .filter(|w| w.get("minimized").and_then(Value::as_bool) == Some(true))
@@ -338,7 +179,7 @@ pub async fn list_windows_async(wayland_socket: Option<&str>, include_atspi: boo
     json!({
         "ok": true,
         "running": true,
-        "compositor": compositor,
+        "compositor": "amice-desk",
         "multiwindow_supported": true,
         "output": {"width": out_w, "height": out_h},
         "count": windows.len(),
@@ -349,14 +190,13 @@ pub async fn list_windows_async(wayland_socket: Option<&str>, include_atspi: boo
     })
 }
 
-pub fn list_windows(wayland_socket: Option<&str>, include_atspi: bool) -> Value {
+pub fn list_windows(wayland_socket: Option<&str>) -> Value {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(list_windows_async(wayland_socket, include_atspi)))
+        tokio::task::block_in_place(|| handle.block_on(list_windows_async(wayland_socket)))
     } else {
-        let rt = tokio::runtime::Runtime::new().ok();
-        match rt {
-            Some(r) => r.block_on(list_windows_async(wayland_socket, include_atspi)),
-            None => json!({"ok": false, "windows": []}),
+        match tokio::runtime::Runtime::new() {
+            Ok(r) => r.block_on(list_windows_async(wayland_socket)),
+            Err(_) => json!({"ok": false, "windows": []}),
         }
     }
 }
@@ -412,9 +252,6 @@ pub fn find_window(
             score = 60;
         }
         if score > 0 {
-            if w.get("parent_id").and_then(Value::as_i64).unwrap_or(-1) == -1 {
-                score += 10;
-            }
             if w.get("activated").and_then(Value::as_bool) == Some(true) {
                 score += 5;
             }
@@ -433,7 +270,6 @@ pub async fn window_action_async(
     window_id: Option<i64>,
     app: Option<&str>,
     wayland_socket: Option<&str>,
-    include_atspi: bool,
 ) -> Value {
     let act = action.trim().to_lowercase();
     if !SUPPORTED_ACTIONS.contains(&act.as_str()) {
@@ -443,17 +279,9 @@ pub async fn window_action_async(
         });
     }
 
-    let snap = list_windows_async(wayland_socket, false).await;
+    let snap = list_windows_async(wayland_socket).await;
     if snap.get("ok").and_then(Value::as_bool) != Some(true) {
         return snap;
-    }
-    if snap.get("multiwindow_supported").and_then(Value::as_bool) != Some(true) {
-        return json!({
-            "ok": false,
-            "multiwindow_supported": false,
-            "compositor": snap.get("compositor"),
-            "error": snap.get("warning").and_then(Value::as_str).unwrap_or("Active compositor does not support window minimize/maximize"),
-        });
     }
 
     let sock = wayland_socket
@@ -466,16 +294,19 @@ pub async fn window_action_async(
         });
 
     if act == "minimize_all" || act == "minimize-all" {
-        let res = toplevel_ctl("minimize-all", "", sock.as_deref());
-        let updated = list_windows_async(sock.as_deref(), include_atspi).await;
-        return json!({
-            "ok": res.ok,
-            "action": "minimize_all",
-            "affected_ids": res.affected_ids.unwrap_or_default(),
-            "count": updated.get("count").and_then(Value::as_u64).unwrap_or(0),
-            "minimized_count": updated.get("minimized_count").and_then(Value::as_u64).unwrap_or(0),
-            "windows": updated.get("windows").cloned().unwrap_or_else(|| json!([])),
-        });
+        let ctl_res = crate::desk::ctl_window("minimize_all", None, None, sock.as_deref());
+        let updated = list_windows_async(sock.as_deref()).await;
+        return match ctl_res {
+            Ok(v) => json!({
+                "ok": true,
+                "action": "minimize_all",
+                "affected_ids": v.get("affected_ids").cloned().unwrap_or_else(|| json!([])),
+                "count": updated.get("count").and_then(Value::as_u64).unwrap_or(0),
+                "minimized_count": updated.get("minimized_count").and_then(Value::as_u64).unwrap_or(0),
+                "windows": updated.get("windows").cloned().unwrap_or_else(|| json!([])),
+            }),
+            Err(e) => json!({"ok": false, "action": "minimize_all", "error": e}),
+        };
     }
 
     let win_list = snap
@@ -515,8 +346,8 @@ pub async fn window_action_async(
     };
 
     let tid = target.get("id").and_then(Value::as_i64).unwrap_or(0);
-    let ctl_res = toplevel_ctl(resolved_act, &format!("id:{tid}"), sock.as_deref());
-    let updated = list_windows_async(sock.as_deref(), include_atspi).await;
+    let ctl_res = crate::desk::ctl_window(resolved_act, Some(tid), None, sock.as_deref());
+    let updated = list_windows_async(sock.as_deref()).await;
     let updated_list = updated
         .get("windows")
         .and_then(Value::as_array)
@@ -525,11 +356,42 @@ pub async fn window_action_async(
     let updated_target = find_window(None, Some(tid), None, &updated_list).unwrap_or(target);
 
     json!({
-        "ok": ctl_res.ok,
+        "ok": ctl_res.is_ok(),
         "action": resolved_act,
         "target": updated_target,
         "active_window": updated.get("active_window").cloned().unwrap_or(Value::Null),
         "windows": updated_list,
-        "error": ctl_res.error,
+        "error": ctl_res.err(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrich_desk_window_preserves_compositor_geometry_and_adds_meta() {
+        let raw = json!({
+            "id": 3,
+            "app_id": "gnome-calculator",
+            "title": "Calculator",
+            "bbox": [100, 120, 360, 480],
+            "frame_bbox": [99, 92, 362, 509],
+            "has_ssd": true,
+            "z_order": 0,
+            "activated": true,
+            "minimized": false,
+            "maximized": false,
+            "fullscreen": false,
+            "occluded": false,
+            "controls": []
+        });
+        let metas = vec![json!({"app": "gnome-calculator", "runtime": "gtk", "debug_port": null})];
+        let enriched = enrich_desk_window(&raw, &metas);
+        assert_eq!(enriched["app"], json!("gnome-calculator"));
+        assert_eq!(enriched["runtime"], json!("gtk"));
+        assert_eq!(enriched["visible"], json!(true));
+        assert_eq!(enriched["has_ssd"], json!(true));
+        assert_eq!(enriched["bbox"], json!([100, 120, 360, 480]));
+    }
 }

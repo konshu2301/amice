@@ -69,7 +69,7 @@ amice/
 ├── VERSION                     # Single source of truth for semantic version (0.4.0)
 ├── CHANGELOG.md                # Release notes following Keep a Changelog + SemVer
 ├── README.md                   # Complete architectural guide & documentation
-├── assets/                     # Pointer SVG (`amice_pointer.svg`) & fallback wallpaper
+├── assets/                     # Pointer SVG (`amice_pointer.svg`), liquid-glass frame (`liquid_glass_frame.svg`), & fallback wallpaper (`wallpaper.jpg`)
 ├── desk/                       # Pure-Rust nested Wayland compositor & desktop shell (`amice-desk`)
 │   ├── Cargo.toml              # Smithay, wayland-client/egl, tiny-skia, ttf-parser, resvg, png, zune-jpeg
 │   └── src/                    # Host Wayland/EGL backend, compositor state, shell UI, JSON, app sync, wlr

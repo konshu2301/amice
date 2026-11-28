@@ -8,8 +8,8 @@ use crate::atspi_client::{
     find_elements as atspi_find_elements,
 };
 use crate::cdp::CdpClient;
+use crate::colors::annotate_elements_and_layout;
 use crate::display::status as display_status;
-use crate::wayland::annotate_elements_and_layout;
 use crate::wm::{find_window, list_windows_async};
 
 pub struct UnifiedInspector {
@@ -43,7 +43,7 @@ impl UnifiedInspector {
     }
 
     async fn resolve_window_context(&self, app_name: Option<&str>) -> Value {
-        let snap = list_windows_async(None, true).await;
+        let snap = list_windows_async(None).await;
         if snap.get("running").and_then(Value::as_bool) != Some(true) {
             return json!({
                 "window": Value::Null,
@@ -125,7 +125,7 @@ impl UnifiedInspector {
     }
 
     async fn get_any_cdp_client(&self) -> Option<CdpClient> {
-        let snap = list_windows_async(None, false).await;
+        let snap = list_windows_async(None).await;
         if snap.get("ok").and_then(Value::as_bool) == Some(true) {
             if let Some(aw) = snap.get("active_window") {
                 if aw.get("debug_protocol").and_then(Value::as_str) == Some("cdp") {
@@ -191,7 +191,7 @@ impl UnifiedInspector {
         let win = ctx.get("window").cloned().unwrap_or(Value::Null);
         let asks_shell = app_name.is_none_or(|a| matches!(a, "" | "shell" | "amice" | "desktop"));
         if win.is_null() && asks_shell {
-            if let Some(res) = crate::desk::shell_elements(query, role) {
+            if let Some(res) = crate::desk::shell_elements(query, role, in_viewport_only, include_colors) {
                 return res;
             }
         }
@@ -270,6 +270,9 @@ impl UnifiedInspector {
         }
 
         Self::shift_elements(&mut items, origin);
+        if !win.is_null() {
+            crate::desk::append_ssd_controls(&win, &mut items, query, role);
+        }
 
         let mut out = serde_json::Map::new();
         out.insert("ok".to_string(), json!(true));

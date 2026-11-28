@@ -77,7 +77,7 @@ use crate::apps::{
 };
 use crate::ui::{
     DockWindowInfo, PointerAndHudRenderer, ShellUi, SsdRenderer, TitlebarHit, UiHit,
-    WallpaperRenderer, SSD_TITLEBAR_HEIGHT,
+    WallpaperRenderer, SSD_BORDER, SSD_TITLEBAR_HEIGHT,
 };
 use crate::wlr::{
     ForeignToplevelManagerState, ScreencopyState, ToplevelSnapshot, VirtualKeyboardState,
@@ -257,30 +257,96 @@ pub enum GrabMode {
 }
 
 #[allow(dead_code)]
+/// Tracks whether the AI agent currently owns desktop control (restricting host user input
+/// and revealing the liquid-glass perimeter gradient).
+pub struct AgentControlState {
+    pub active: bool,
+    pub explicit_hold: bool,
+    pub last_activity: std::time::Instant,
+    pub lease_duration: std::time::Duration,
+}
+
+impl AgentControlState {
+    pub fn from_env() -> Self {
+        let lease_ms = std::env::var("AMICE_AGENT_LEASE_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(10_000)
+            .clamp(500, 300_000);
+        Self {
+            active: false,
+            explicit_hold: false,
+            last_activity: std::time::Instant::now(),
+            lease_duration: std::time::Duration::from_millis(lease_ms),
+        }
+    }
+
+    pub fn engage_auto(&mut self) -> bool {
+        let changed = !self.active;
+        self.active = true;
+        self.last_activity = std::time::Instant::now();
+        changed
+    }
+
+    pub fn set_explicit(&mut self, hold: bool) -> bool {
+        if hold {
+            let changed = !self.active || !self.explicit_hold;
+            self.active = true;
+            self.explicit_hold = true;
+            self.last_activity = std::time::Instant::now();
+            changed
+        } else {
+            let changed = self.active || self.explicit_hold;
+            self.active = false;
+            self.explicit_hold = false;
+            changed
+        }
+    }
+
+    pub fn refresh(&mut self) -> bool {
+        if self.active && !self.explicit_hold && self.last_activity.elapsed() >= self.lease_duration {
+            self.active = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn mode_str(&self) -> &'static str {
+        if !self.active {
+            "user"
+        } else if self.explicit_hold {
+            "explicit"
+        } else {
+            "auto"
+        }
+    }
+}
+
 pub struct DeskState {
     pub dh: DisplayHandle,
     pub socket_name: String,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
-    pub xdg_decoration_state: XdgDecorationState,
+    pub _xdg_decoration_state: XdgDecorationState,
     pub shm_state: ShmState,
-    pub output_manager_state: OutputManagerState,
+    pub _output_manager_state: OutputManagerState,
     pub seat_state: SeatState<Self>,
     pub data_device_state: DataDeviceState,
     pub primary_selection_state: PrimarySelectionState,
-    pub viewporter_state: ViewporterState,
-    pub single_pixel_buffer_state: SinglePixelBufferState,
-    pub fractional_scale_state: FractionalScaleManagerState,
+    pub _viewporter_state: ViewporterState,
+    pub _single_pixel_buffer_state: SinglePixelBufferState,
+    pub _fractional_scale_state: FractionalScaleManagerState,
     pub xdg_activation_state: XdgActivationState,
-    pub cursor_shape_state: CursorShapeManagerState,
+    pub _cursor_shape_state: CursorShapeManagerState,
     pub layer_shell_state: WlrLayerShellState,
     pub dmabuf_state: DmabufState,
     pub dmabuf_global: Option<DmabufGlobal>,
 
     pub foreign_toplevel: ForeignToplevelManagerState,
     pub screencopy: ScreencopyState,
-    pub virtual_pointer: VirtualPointerState,
+    pub _virtual_pointer: VirtualPointerState,
     pub virtual_keyboard: VirtualKeyboardState,
     /// Set whenever the screen content may have changed.
     pub needs_redraw: bool,
@@ -309,29 +375,96 @@ pub struct DeskState {
     pub ui: ShellUi,
     pub ssd: SsdRenderer,
     pub ptr_hud: PointerAndHudRenderer,
+    pub agent_control: AgentControlState,
+}
+
+fn rect_subtract(
+    r: Rectangle<i32, Logical>,
+    cut: Rectangle<i32, Logical>,
+    out: &mut Vec<Rectangle<i32, Logical>>,
+) {
+    let rx0 = r.loc.x;
+    let ry0 = r.loc.y;
+    let rx1 = rx0 + r.size.w;
+    let ry1 = ry0 + r.size.h;
+    let ix0 = rx0.max(cut.loc.x);
+    let iy0 = ry0.max(cut.loc.y);
+    let ix1 = rx1.min(cut.loc.x + cut.size.w);
+    let iy1 = ry1.min(cut.loc.y + cut.size.h);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        out.push(r);
+        return;
+    }
+    if iy0 > ry0 {
+        out.push(Rectangle::new((rx0, ry0).into(), (rx1 - rx0, iy0 - ry0).into()));
+    }
+    if iy1 < ry1 {
+        out.push(Rectangle::new((rx0, iy1).into(), (rx1 - rx0, ry1 - iy1).into()));
+    }
+    if ix0 > rx0 {
+        out.push(Rectangle::new((rx0, iy0).into(), (ix0 - rx0, iy1 - iy0).into()));
+    }
+    if ix1 < rx1 {
+        out.push(Rectangle::new((ix1, iy0).into(), (rx1 - ix1, iy1 - iy0).into()));
+    }
+}
+
+pub fn is_rect_occluded(
+    target: Rectangle<i32, Logical>,
+    blockers: &[Rectangle<i32, Logical>],
+) -> bool {
+    if target.size.w <= 0 || target.size.h <= 0 || blockers.is_empty() {
+        return false;
+    }
+    let mut rem = vec![target];
+    let mut next = Vec::new();
+    for &b in blockers {
+        if b.size.w <= 0 || b.size.h <= 0 {
+            continue;
+        }
+        next.clear();
+        for piece in rem.drain(..) {
+            rect_subtract(piece, b, &mut next);
+        }
+        std::mem::swap(&mut rem, &mut next);
+        if rem.is_empty() {
+            return true;
+        }
+    }
+    rem.is_empty()
+}
+
+fn push_rect_json(out: &mut String, r: Rectangle<i32, Logical>) {
+    use std::fmt::Write;
+    let _ = write!(out, "[{},{},{},{}]", r.loc.x, r.loc.y, r.size.w, r.size.h);
+}
+
+fn push_center_json(out: &mut String, r: Rectangle<i32, Logical>) {
+    use std::fmt::Write;
+    let _ = write!(out, "[{},{}]", r.loc.x + r.size.w / 2, r.loc.y + r.size.h / 2);
 }
 
 impl DeskState {
     pub fn new(dh: &DisplayHandle, socket_name: String, init_w: i32, init_h: i32) -> Self {
         let compositor_state = CompositorState::new::<Self>(dh);
         let xdg_shell_state = XdgShellState::new::<Self>(dh);
-        let xdg_decoration_state = XdgDecorationState::new::<Self>(dh);
+        let _xdg_decoration_state = XdgDecorationState::new::<Self>(dh);
         let shm_state = ShmState::new::<Self>(dh, vec![]);
-        let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(dh);
+        let _output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(dh);
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(dh);
         let primary_selection_state = PrimarySelectionState::new::<Self>(dh);
-        let viewporter_state = ViewporterState::new::<Self>(dh);
-        let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(dh);
-        let fractional_scale_state = FractionalScaleManagerState::new::<Self>(dh);
+        let _viewporter_state = ViewporterState::new::<Self>(dh);
+        let _single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(dh);
+        let _fractional_scale_state = FractionalScaleManagerState::new::<Self>(dh);
         let xdg_activation_state = XdgActivationState::new::<Self>(dh);
-        let cursor_shape_state = CursorShapeManagerState::new::<Self>(dh);
+        let _cursor_shape_state = CursorShapeManagerState::new::<Self>(dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(dh);
         let dmabuf_state = DmabufState::new();
 
         let foreign_toplevel = ForeignToplevelManagerState::new(dh);
         let screencopy = ScreencopyState::new(dh);
-        let virtual_pointer = VirtualPointerState::new(dh);
+        let _virtual_pointer = VirtualPointerState::new(dh);
         let virtual_keyboard = VirtualKeyboardState::new(dh);
 
         let mut seat = seat_state.new_wl_seat(dh, "seat0");
@@ -368,23 +501,23 @@ impl DeskState {
             socket_name,
             compositor_state,
             xdg_shell_state,
-            xdg_decoration_state,
+            _xdg_decoration_state,
             shm_state,
-            output_manager_state,
+            _output_manager_state,
             seat_state,
             data_device_state,
             primary_selection_state,
-            viewporter_state,
-            single_pixel_buffer_state,
-            fractional_scale_state,
+            _viewporter_state,
+            _single_pixel_buffer_state,
+            _fractional_scale_state,
             xdg_activation_state,
-            cursor_shape_state,
+            _cursor_shape_state,
             layer_shell_state,
             dmabuf_state,
             dmabuf_global: None,
             foreign_toplevel,
             screencopy,
-            virtual_pointer,
+            _virtual_pointer,
             virtual_keyboard,
             needs_redraw: true,
             published: String::new(),
@@ -408,7 +541,30 @@ impl DeskState {
             ui: ShellUi::new(),
             ssd: SsdRenderer::new(),
             ptr_hud: PointerAndHudRenderer::new(),
+            agent_control: AgentControlState::from_env(),
         }
+    }
+
+    pub fn engage_agent_control(&mut self) {
+        if self.agent_control.engage_auto() {
+            self.needs_redraw = true;
+            self.publish_state();
+        }
+    }
+
+    pub fn set_agent_control(&mut self, active: bool) {
+        if self.agent_control.set_explicit(active) {
+            self.needs_redraw = true;
+            self.publish_state();
+        }
+    }
+
+    pub fn is_agent_controlled(&mut self) -> bool {
+        if self.agent_control.refresh() {
+            self.needs_redraw = true;
+            self.publish_state();
+        }
+        self.agent_control.active
     }
 
     pub fn output_size(&self) -> smithay::utils::Size<i32, Logical> {
@@ -543,9 +699,16 @@ impl DeskState {
         self.popups.cleanup();
 
         // 5. Render UI/Wallpaper caches
+        if self.agent_control.refresh() {
+            self.needs_redraw = true;
+        }
         let sz = self.output_size();
-        self.wallpaper
-            .ensure(self.host_sync.wallpaper_path(), sz, self.ui.grid_visible);
+        self.wallpaper.ensure(
+            self.host_sync.wallpaper_path(),
+            sz,
+            self.ui.grid_visible,
+            self.agent_control.active,
+        );
         if self
             .ui
             .layout_and_render(sz, &self.all_apps, &self.host_sync, &mut self.icons)
@@ -557,55 +720,306 @@ impl DeskState {
         }
     }
 
-    /// Write window geometry and shell elements where the amice control plane reads
-    /// them. Wayland does not tell clients where windows are, so we do.
-    fn publish_state(&mut self) {
+    pub fn build_state_json(&self) -> String {
         use std::fmt::Write;
-        let mut text = String::with_capacity(2048);
-        text.push_str("{\"windows\":[");
-        let mut first = true;
+        let out_sz = self.output_size();
+        let px = self.pointer_loc.x.round() as i32;
+        let py = self.pointer_loc.y.round() as i32;
+
+        struct VisWin<'a> {
+            mw: &'a ManagedWindow,
+            title: String,
+            app_id: String,
+            bbox: Rectangle<i32, Logical>,
+            frame_bbox: Rectangle<i32, Logical>,
+            loc: Point<i32, Logical>,
+            client_size: smithay::utils::Size<i32, Logical>,
+            z_order: usize,
+            occluded: bool,
+        }
+
+        let mut visible: Vec<VisWin<'_>> = Vec::new();
+        let mut popups_list: Vec<(u64, Rectangle<i32, Logical>)> = Vec::new();
+        let mut upper_blockers: Vec<Rectangle<i32, Logical>> = Vec::new();
+
+        // Visible windows stacked top-to-bottom (`space.elements().rev()`).
+        for win in self.space.elements().rev() {
+            let Some(mw) = self.windows.iter().find(|m| &m.window == win) else {
+                continue;
+            };
+            if !mw.window.alive() || mw.minimized {
+                continue;
+            }
+            let Some(loc) = self.space.element_location(win) else {
+                continue;
+            };
+            let client_size = win.geometry().size;
+            let bbox = Rectangle::new(loc, client_size);
+            let frame_bbox = if mw.has_ssd && !mw.maximized && !mw.fullscreen {
+                Rectangle::new(
+                    (loc.x - SSD_BORDER, loc.y - SSD_TITLEBAR_HEIGHT).into(),
+                    (
+                        client_size.w.max(120) + SSD_BORDER * 2,
+                        client_size.h.max(40) + SSD_TITLEBAR_HEIGHT + SSD_BORDER,
+                    )
+                        .into(),
+                )
+            } else {
+                bbox
+            };
+
+            let occluded = is_rect_occluded(frame_bbox, &upper_blockers);
+
+            if let Some(surf) = win.wl_surface() {
+                for (popup, rel) in PopupManager::popups_for_surface(&surf) {
+                    let psz = popup.geometry().size;
+                    if psz.w > 0 && psz.h > 0 {
+                        let pr = Rectangle::new((loc.x + rel.x, loc.y + rel.y).into(), psz);
+                        popups_list.push((mw.id, pr));
+                        upper_blockers.push(pr);
+                    }
+                }
+            }
+
+            let z_order = visible.len();
+            let (title, app_id) = Self::window_meta(mw);
+            visible.push(VisWin {
+                mw,
+                title,
+                app_id,
+                bbox,
+                frame_bbox,
+                loc,
+                client_size,
+                z_order,
+                occluded,
+            });
+            upper_blockers.push(frame_bbox);
+        }
+
+        let (grid_vis, search_text, search_focused, cat_name, scroll_y, max_scroll_y, total_matches) =
+            self.ui.grid_snapshot();
+
+        let mut text = String::with_capacity(4096);
+        let _ = write!(
+            text,
+            "{{\"output\":{{\"width\":{},\"height\":{}}},\"pointer\":[{},{}],\"active_window_id\":",
+            out_sz.w, out_sz.h, px, py
+        );
+        match self.active_win_id {
+            Some(id) => {
+                let _ = write!(text, "{id}");
+            }
+            None => text.push_str("null"),
+        }
+        let _ = write!(
+            text,
+            ",\"agent_control\":{},\"agent_control_mode\":\"{}\"",
+            self.agent_control.active,
+            self.agent_control.mode_str()
+        );
+        text.push_str(",\"grid\":{\"visible\":");
+        let _ = write!(text, "{grid_vis},\"search_text\":");
+        crate::json::push_quoted(&mut text, search_text);
+        let _ = write!(text, ",\"search_focused\":{search_focused},\"category\":");
+        crate::json::push_quoted(&mut text, cat_name);
+        let _ = write!(
+            text,
+            ",\"scroll_y\":{:.1},\"max_scroll_y\":{:.1},\"total_matches\":{}}}",
+            scroll_y, max_scroll_y, total_matches
+        );
+        text.push_str(
+            ",\"theme\":{\"background\":\"#063428\",\"surface\":\"#06241c\",\"accent\":\"#9cc677\",\"foreground\":\"#f4f9f1\",\"border\":\"#9cc677\"}",
+        );
+
+        text.push_str(",\"windows\":[");
+        let mut first_win = true;
+        let active_id = self.active_win_id;
+        let write_win_entry = |out: &mut String,
+                               mw: &ManagedWindow,
+                               title: &str,
+                               app_id: &str,
+                               bbox: Rectangle<i32, Logical>,
+                               frame_bbox: Rectangle<i32, Logical>,
+                               client_size: smithay::utils::Size<i32, Logical>,
+                               loc: Point<i32, Logical>,
+                               z_order: i32,
+                               occluded: bool| {
+            out.push_str("{\"id\":");
+            let _ = write!(out, "{},\"app_id\":", mw.id);
+            crate::json::push_quoted(out, app_id);
+            out.push_str(",\"title\":");
+            crate::json::push_quoted(out, title);
+            out.push_str(",\"bbox\":");
+            push_rect_json(out, bbox);
+            out.push_str(",\"frame_bbox\":");
+            push_rect_json(out, frame_bbox);
+            let _ = write!(
+                out,
+                ",\"client_size\":[{},{}],\"z_order\":{},\"activated\":{},\"minimized\":{},\"maximized\":{},\"fullscreen\":{},\"has_ssd\":{},\"occluded\":{},\"controls\":[",
+                client_size.w,
+                client_size.h,
+                z_order,
+                active_id == Some(mw.id) && !mw.minimized,
+                mw.minimized,
+                mw.maximized,
+                mw.fullscreen,
+                mw.has_ssd,
+                occluded
+            );
+            if mw.has_ssd && !mw.minimized && !mw.maximized && !mw.fullscreen {
+                for (ci, (kind, name, role, rect)) in
+                    SsdRenderer::controls(loc, client_size).into_iter().enumerate()
+                {
+                    if ci > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(
+                        out,
+                        "{{\"kind\":\"{kind}\",\"name\":\"{name}\",\"role\":\"{role}\",\"bbox\":"
+                    );
+                    push_rect_json(out, rect);
+                    out.push_str(",\"center\":");
+                    push_center_json(out, rect);
+                    out.push('}');
+                }
+            }
+            out.push_str("]}");
+        };
+
+        for vw in &visible {
+            if !first_win {
+                text.push(',');
+            }
+            first_win = false;
+            write_win_entry(
+                &mut text,
+                vw.mw,
+                &vw.title,
+                &vw.app_id,
+                vw.bbox,
+                vw.frame_bbox,
+                vw.client_size,
+                vw.loc,
+                vw.z_order as i32,
+                vw.occluded,
+            );
+        }
         for mw in &self.windows {
-            if !mw.window.alive() {
+            if !mw.window.alive() || visible.iter().any(|vw| vw.mw.id == mw.id) {
                 continue;
             }
             let (title, app_id) = Self::window_meta(mw);
-            let bbox = match self.space.element_location(&mw.window) {
-                Some(loc) if !mw.minimized => {
-                    let size = mw.window.geometry().size;
-                    [loc.x, loc.y, size.w, size.h]
-                }
-                _ => [0; 4],
-            };
-            if !first {
+            let csz = mw.window.geometry().size;
+            let zero = Rectangle::new((0, 0).into(), (0, 0).into());
+            if !first_win {
                 text.push(',');
             }
-            first = false;
-            text.push_str("{\"app_id\":");
-            crate::json::push_quoted(&mut text, &app_id);
-            text.push_str(",\"title\":");
-            crate::json::push_quoted(&mut text, &title);
-            let _ = write!(
-                text,
-                ",\"bbox\":[{},{},{},{}]}}",
-                bbox[0], bbox[1], bbox[2], bbox[3]
+            first_win = false;
+            write_win_entry(
+                &mut text,
+                mw,
+                &title,
+                &app_id,
+                zero,
+                zero,
+                csz,
+                (0, 0).into(),
+                -1,
+                false,
             );
         }
+
+        text.push_str("],\"popups\":[");
+        for (pi, (wid, pr)) in popups_list.iter().enumerate() {
+            if pi > 0 {
+                text.push(',');
+            }
+            let _ = write!(text, "{{\"window_id\":{wid},\"bbox\":");
+            push_rect_json(&mut text, *pr);
+            text.push_str(",\"center\":");
+            push_center_json(&mut text, *pr);
+            text.push('}');
+        }
+
         text.push_str("],\"shell\":[");
-        for (i, (role, name, r, selected)) in self.ui.elements(&self.all_apps).into_iter().enumerate() {
+        for (i, el) in self.ui.detailed_elements(&self.all_apps).into_iter().enumerate() {
             if i > 0 {
                 text.push(',');
             }
-            text.push_str("{\"role\":");
-            crate::json::push_quoted(&mut text, role);
-            text.push_str(",\"name\":");
-            crate::json::push_quoted(&mut text, &name);
+            let occluded = el.in_viewport && is_rect_occluded(el.rect, &upper_blockers);
             let _ = write!(
                 text,
-                ",\"selected\":{},\"bbox\":[{},{},{},{}]}}",
-                selected, r.loc.x, r.loc.y, r.size.w, r.size.h
+                "{{\"id\":{i},\"kind\":\"{}\",\"role\":\"{}\",\"name\":",
+                el.kind, el.role
+            );
+            crate::json::push_quoted(&mut text, &el.name);
+            text.push_str(",\"bbox\":");
+            push_rect_json(&mut text, el.rect);
+            text.push_str(",\"center\":");
+            push_center_json(&mut text, el.rect);
+            let _ = write!(
+                text,
+                ",\"in_viewport\":{},\"occluded\":{},\"selected\":{},\"focused\":{}",
+                el.in_viewport, occluded, el.selected, el.focused
+            );
+            if let Some(ref val) = el.value {
+                text.push_str(",\"value\":");
+                crate::json::push_quoted(&mut text, val);
+            }
+            if let Some(ref app_id) = el.app_id {
+                text.push_str(",\"app_id\":");
+                crate::json::push_quoted(&mut text, app_id);
+            }
+            if let Some(wid) = el.window_id {
+                let _ = write!(text, ",\"window_id\":{wid}");
+            }
+            if let Some(act) = el.activated {
+                let _ = write!(text, ",\"activated\":{act}");
+            }
+            if let Some(min) = el.minimized {
+                let _ = write!(text, ",\"minimized\":{min}");
+            }
+            if let Some(ref cats) = el.categories {
+                text.push_str(",\"categories\":");
+                crate::json::push_quoted(&mut text, cats);
+            }
+            text.push_str(",\"states\":[\"VISIBLE\"");
+            if el.in_viewport && !occluded {
+                text.push_str(",\"SHOWING\"");
+            }
+            text.push_str(",\"SENSITIVE\",\"FOCUSABLE\"");
+            if el.focused {
+                text.push_str(",\"FOCUSED\"");
+            }
+            if el.role == "text" {
+                text.push_str(",\"EDITABLE\"");
+            }
+            if el.selected {
+                text.push_str(",\"SELECTED\"");
+            }
+            if el.activated == Some(true) && el.minimized != Some(true) {
+                text.push_str(",\"ACTIVE\"");
+            }
+            if el.minimized == Some(true) {
+                text.push_str(",\"MINIMIZED\"");
+            }
+            if occluded {
+                text.push_str(",\"OCCLUDED\"");
+            }
+            let _ = write!(
+                text,
+                "],\"colors\":{{\"background\":\"{}\",\"foreground\":\"{}\",\"border\":\"{}\"}}}}",
+                el.bg, el.fg, el.border
             );
         }
         text.push_str("]}");
+        text
+    }
+
+    /// Write window geometry and rich shell UI details where the amice control plane reads them.
+    pub fn publish_state(&mut self) {
+        let text = self.build_state_json();
         if text == self.published {
             return;
         }
@@ -622,6 +1036,19 @@ impl DeskState {
             Ok(()) => self.published = text,
             Err(e) => eprintln!("amice-desk: could not publish state: {e}"),
         }
+    }
+
+    pub fn minimize_all_windows(&mut self) -> Vec<u64> {
+        let ids: Vec<u64> = self
+            .windows
+            .iter()
+            .filter(|m| !m.minimized)
+            .map(|m| m.id)
+            .collect();
+        for &id in &ids {
+            self.set_window_minimized(id, true);
+        }
+        ids
     }
 
     pub fn focus_window(&mut self, win_id: u64) {
@@ -1191,6 +1618,90 @@ impl DeskState {
         self.apply_shell_key_action(action_to_run, launch_match);
     }
 
+    /// Inject a sequence of non-ASCII Unicode characters via a temporary XKB keymap,
+    /// or forward directly to the App Grid search bar when no client is focused.
+    pub fn inject_unicode_chars(&mut self, chars: &[char], mut time: u32) -> u32 {
+        use std::collections::HashMap;
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::fd::AsFd;
+        use smithay::reexports::rustix;
+        use smithay::reexports::wayland_server::protocol::wl_keyboard::{
+            KeyState as WlKeyState, KeymapFormat as WlKeymapFormat,
+        };
+
+        self.needs_redraw = true;
+        if chars.is_empty() {
+            return time;
+        }
+        let kbd_handle = self.seat.get_keyboard();
+        let client = kbd_handle
+            .as_ref()
+            .and_then(|kh| kh.current_focus())
+            .and_then(|f| f.wl_surface().map(|s| s.into_owned()))
+            .and_then(|surf| self.dh.get_client(surf.id()).ok());
+
+        let (Some(kh), Some(cl)) = (kbd_handle, client) else {
+            for &ch in chars {
+                if !ch.is_control() {
+                    self.ui.on_text_input(ch);
+                }
+            }
+            return time;
+        };
+
+        let mut map: HashMap<char, u32> = HashMap::new();
+        let mut kc_defs = String::new();
+        let mut sym_defs = String::new();
+        let mut next_xkb: u32 = 9;
+        for &ch in chars {
+            if map.contains_key(&ch) || next_xkb > 245 {
+                continue;
+            }
+            let xkb_code = next_xkb;
+            next_xkb += 1;
+            let evdev_code = xkb_code - 8;
+            let sym = format!("U{:04X}", ch as u32);
+            kc_defs.push_str(&format!("    <K{evdev_code}> = {xkb_code};\n"));
+            sym_defs.push_str(&format!("    key <K{evdev_code}> {{ [ {sym} ] }};\n"));
+            map.insert(ch, evdev_code);
+        }
+        let max_kc = next_xkb.saturating_sub(1).max(9);
+        let keymap = format!(
+            "xkb_keymap {{\n\
+             xkb_keycodes \"(unnamed)\" {{\n    minimum = 8;\n    maximum = {max_kc};\n{kc_defs}}};\n\
+             xkb_types \"(unnamed)\" {{ include \"complete\" }};\n\
+             xkb_compatibility \"(unnamed)\" {{ include \"complete\" }};\n\
+             xkb_symbols \"(unnamed)\" {{\n{sym_defs}}};\n\
+             }};\n"
+        );
+        let Ok(fd) = rustix::fs::memfd_create(c"amice-ctl-keymap", rustix::fs::MemfdFlags::CLOEXEC) else {
+            return time;
+        };
+        let mut file = std::fs::File::from(fd);
+        if file.write_all(keymap.as_bytes()).is_err() || file.seek(SeekFrom::Start(0)).is_err() {
+            return time;
+        }
+        let size = keymap.len() as u32;
+        for kbd in kh.client_keyboards(&cl) {
+            kbd.keymap(WlKeymapFormat::XkbV1, file.as_fd(), size);
+            let serial: u32 = SERIAL_COUNTER.next_serial().into();
+            kbd.modifiers(serial, 0, 0, 0, 0);
+        }
+        for &ch in chars {
+            if let Some(&evdev) = map.get(&ch) {
+                let s1: u32 = SERIAL_COUNTER.next_serial().into();
+                let s2: u32 = SERIAL_COUNTER.next_serial().into();
+                for kbd in kh.client_keyboards(&cl) {
+                    kbd.key(s1, time, evdev, WlKeyState::Pressed);
+                    kbd.key(s2, time.wrapping_add(2), evdev, WlKeyState::Released);
+                }
+                time = time.wrapping_add(4);
+            }
+        }
+        self.needs_keymap_restore = true;
+        time
+    }
+
     pub fn handle_shell_virtual_key(&mut self, sym: Keysym, utf8: &str, mods_depressed: u32) {
         self.needs_redraw = true;
         let mut launch_match = None;
@@ -1520,7 +2031,7 @@ impl XdgShellHandler for DeskState {
                     }
                 }
                 if let Some(ptr) = self.seat.get_pointer() {
-                    let _ = ptr.set_grab(
+                    ptr.set_grab(
                         self,
                         smithay::desktop::PopupPointerGrab::new(&grab),
                         serial,
@@ -1799,3 +2310,48 @@ smithay::reexports::wayland_server::delegate_dispatch!(
         smithay::reexports::wayland_protocols_misc::zwp_virtual_keyboard_v1::server::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1: crate::wlr::VirtualKeyboardData
     ] => VirtualKeyboardState
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_rect_occluded_handles_partial_and_multi_cover() {
+        let target = Rectangle::new((100, 100).into(), (200, 100).into());
+        // Left half covered -> not fully occluded
+        let left = Rectangle::new((100, 100).into(), (100, 100).into());
+        assert!(!is_rect_occluded(target, &[left]));
+        // Left + right halves together cover target completely
+        let right = Rectangle::new((200, 100).into(), (100, 100).into());
+        assert!(is_rect_occluded(target, &[left, right]));
+    }
+
+    #[test]
+    fn agent_control_handles_auto_lease_and_explicit_lock() {
+        let mut ac = AgentControlState {
+            active: false,
+            explicit_hold: false,
+            last_activity: std::time::Instant::now(),
+            lease_duration: std::time::Duration::from_millis(20),
+        };
+        assert_eq!(ac.mode_str(), "user");
+        assert!(ac.engage_auto());
+        assert!(ac.active);
+        assert_eq!(ac.mode_str(), "auto");
+
+        // After lease expires without explicit hold, auto control releases
+        ac.last_activity -= std::time::Duration::from_millis(30);
+        assert!(ac.refresh());
+        assert!(!ac.active);
+        assert_eq!(ac.mode_str(), "user");
+
+        // Explicit hold survives past lease timeout until explicitly released
+        assert!(ac.set_explicit(true));
+        ac.last_activity -= std::time::Duration::from_secs(60);
+        assert!(!ac.refresh());
+        assert!(ac.active);
+        assert_eq!(ac.mode_str(), "explicit");
+        assert!(ac.set_explicit(false));
+        assert!(!ac.active);
+    }
+}

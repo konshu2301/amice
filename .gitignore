@@ -17,3 +17,4 @@ storage/
 *.png
 !assets/*.png
 *.jpg
+!assets/*.jpg

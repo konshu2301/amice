@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -256,27 +256,35 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ForeignToplevelHandleData, DeskState>
         let id = data.win_id;
         match request {
             zwlr_foreign_toplevel_handle_v1::Request::SetMaximized => {
+                state.engage_agent_control();
                 state.set_window_maximized(id, true);
             }
             zwlr_foreign_toplevel_handle_v1::Request::UnsetMaximized => {
+                state.engage_agent_control();
                 state.set_window_maximized(id, false);
             }
             zwlr_foreign_toplevel_handle_v1::Request::SetMinimized => {
+                state.engage_agent_control();
                 state.set_window_minimized(id, true);
             }
             zwlr_foreign_toplevel_handle_v1::Request::UnsetMinimized => {
+                state.engage_agent_control();
                 state.set_window_minimized(id, false);
             }
             zwlr_foreign_toplevel_handle_v1::Request::SetFullscreen { .. } => {
+                state.engage_agent_control();
                 state.set_window_fullscreen(id, true);
             }
             zwlr_foreign_toplevel_handle_v1::Request::UnsetFullscreen => {
+                state.engage_agent_control();
                 state.set_window_fullscreen(id, false);
             }
             zwlr_foreign_toplevel_handle_v1::Request::Activate { .. } => {
+                state.engage_agent_control();
                 state.focus_window(id);
             }
             zwlr_foreign_toplevel_handle_v1::Request::Close => {
+                state.engage_agent_control();
                 state.close_window(id);
             }
             zwlr_foreign_toplevel_handle_v1::Request::SetRectangle { .. }
@@ -404,7 +412,7 @@ fn write_framebuffer_to_wl_buffer(
             let srow = &src_rgba[src_row_off..src_row_off + rw * 4];
             let drow = &mut dst_slice[dst_row_off..dst_row_off + rw * 4];
             if is_bgra {
-                for (spx, dpx) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
+                for (spx, dpx) in srow.as_chunks::<4>().0.iter().zip(drow.as_chunks_mut::<4>().0.iter_mut()) {
                     // Un-premultiply if alpha in (0..255) for crisp SHM screenshot consumers
                     let a = spx[3];
                     if a == 255 || a == 0 {
@@ -711,6 +719,7 @@ impl Dispatch<ZwlrVirtualPointerV1, VirtualPointerData, DeskState> for VirtualPo
                 });
             }
             zwlr_virtual_pointer_v1::Request::Frame => {
+                state.engage_agent_control();
                 let frame = std::mem::take(&mut *pf);
                 drop(pf);
                 if let Some((loc, t)) = frame.motion {
@@ -860,6 +869,7 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardData, DeskState> for VirtualK
                 mods_locked,
                 group,
             } => {
+                state.engage_agent_control();
                 let kbd_handle = state.seat.get_keyboard();
                 let client = kbd_handle
                     .as_ref()
@@ -886,6 +896,7 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardData, DeskState> for VirtualK
                 }
             }
             zwp_virtual_keyboard_v1::Request::Key { time, key, state: kstate } => {
+                state.engage_agent_control();
                 let kbd_handle = state.seat.get_keyboard();
                 let client = kbd_handle
                     .as_ref()
@@ -943,7 +954,7 @@ fn ensure_vk_keymap_sent(
     let Ok(fd) = rustix::fs::memfd_create(c"amice-vk-keymap", rustix::fs::MemfdFlags::CLOEXEC) else {
         return;
     };
-    let mut file = std::fs::File::from(OwnedFd::from(fd));
+    let mut file = std::fs::File::from(fd);
     if file.write_all(&vk.keymap_bytes).is_err() || file.seek(SeekFrom::Start(0)).is_err() {
         return;
     }

@@ -1,13 +1,12 @@
 mod atspi_client;
 mod cdp;
+mod colors;
 mod desk;
 mod display;
-mod hud;
 mod inspector;
 mod launcher;
 mod mcp_server;
 mod paths;
-mod wayland;
 mod wm;
 
 use std::fs;
@@ -16,12 +15,12 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
+use crate::desk::capture_png_file;
 use crate::display::{display_status_with_windows, run_notify_daemon, start, stop};
 use crate::inspector::UnifiedInspector;
 use crate::launcher::search_applications;
-use crate::paths::{find_in_path, get_version, logs_dir, project_root};
-use crate::wayland::{capture_png_file, toplevel_ctl};
-use crate::wm::list_windows_async;
+use crate::paths::{get_version, logs_dir, project_root};
+use crate::wm::{list_windows_async, window_action_async};
 
 fn install_connector_and_config() -> Result<Value, String> {
     let root = project_root();
@@ -127,9 +126,15 @@ async fn main() {
         "toplevel" => {
             let action = args.get(2).map(String::as_str).unwrap_or("list");
             let selector = args.get(3).map(String::as_str).unwrap_or("");
-            let snap = toplevel_ctl(action, selector, None);
-            println!("{}", serde_json::to_string(&snap).unwrap_or_default());
-            if !snap.ok {
+            let res = if action == "list" || action.is_empty() {
+                list_windows_async(None).await
+            } else {
+                let win_id = selector.strip_prefix("id:").and_then(|s| s.parse::<i64>().ok());
+                let query = (win_id.is_none() && !selector.is_empty()).then_some(selector);
+                window_action_async(action, query, win_id, None, None).await
+            };
+            println!("{}", serde_json::to_string(&res).unwrap_or_default());
+            if res.get("ok").and_then(Value::as_bool) != Some(true) {
                 std::process::exit(1);
             }
         }
@@ -147,17 +152,25 @@ async fn main() {
             };
             println!(
                 "{}",
-                serde_json::to_string_pretty(&start(cmd, None, None)).unwrap_or_default()
+                serde_json::to_string_pretty(&start(cmd, None)).unwrap_or_default()
             );
         }
         "launch" if args.len() > 2 => {
             println!("{}", crate::display::launch_app(&crate::display::shell_join(&args[2..])));
         }
+        "control" => {
+            let action = args.get(2).map(String::as_str).unwrap_or("status");
+            let res = crate::desk::ctl_agent_control(action);
+            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+            if res.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+                std::process::exit(1);
+            }
+        }
         "stop" => {
             println!("{}", serde_json::to_string_pretty(&stop()).unwrap_or_default());
         }
         "windows" => {
-            let res = list_windows_async(None, true).await;
+            let res = list_windows_async(None).await;
             println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
         }
         "search" => {
@@ -201,11 +214,7 @@ async fn main() {
             println!("amice {} (rust {})", get_version(), env!("CARGO_PKG_VERSION"));
         }
         other => {
-            if find_in_path(other).is_some() {
-                eprintln!("Unknown subcommand '{other}'. Usage: amice [mcp|notify|toplevel|status|start|stop|windows|search|elements|screenshot|install|version]");
-            } else {
-                eprintln!("Unknown subcommand '{other}'. Usage: amice [mcp|notify|toplevel|status|start|stop|windows|search|elements|screenshot|install|version]");
-            }
+            eprintln!("Unknown subcommand '{other}'. Usage: amice [mcp|notify|toplevel|status|control|start|stop|windows|search|elements|screenshot|install|version]");
             std::process::exit(1);
         }
     }

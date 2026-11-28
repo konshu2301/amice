@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -17,70 +17,10 @@ use crate::launcher::{
     now_epoch_secs, prepare_command, resolve_host_dbus_address,
 };
 use crate::paths::{
-    ensure_storage_dirs, find_in_path, get_version, keyrings_dir, labwc_cfg_dir, logs_dir,
+    desk_binary_path, ensure_storage_dirs, find_in_path, get_version, keyrings_dir, logs_dir,
     project_root, resolve_utf8_lang, runtime_dir, state_file, storage_dir,
 };
 use crate::wm::list_windows;
-
-const LABWC_RC_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<labwc_config>
-  <core>
-    <decoration>server</decoration>
-    <gap>0</gap>
-    <adaptiveSync>no</adaptiveSync>
-    <allowTearing>no</allowTearing>
-  </core>
-  <placement>
-    <policy>center</policy>
-  </placement>
-  <theme>
-    <cornerRadius>8</cornerRadius>
-    <keepBorder>yes</keepBorder>
-    <maximizedDecoration>none</maximizedDecoration>
-    <dropShadows>no</dropShadows>
-    <titlebar>
-      <layout>icon:iconify,max,close</layout>
-      <showTitle>yes</showTitle>
-    </titlebar>
-    <font place="ActiveWindow"><name>sans</name><size>10</size><weight>bold</weight></font>
-    <font place="InactiveWindow"><name>sans</name><size>10</size><weight>normal</weight></font>
-  </theme>
-  <keyboard>
-    <default />
-  </keyboard>
-  <mouse>
-    <default />
-  </mouse>
-  <windowRules>
-    <windowRule title="amice Shell">
-      <skipTaskbar>yes</skipTaskbar>
-      <skipWindowSwitcher>yes</skipWindowSwitcher>
-      <fixedPosition>yes</fixedPosition>
-      <action name="Maximize" />
-      <action name="ToggleAlwaysOnBottom" />
-    </windowRule>
-  </windowRules>
-</labwc_config>
-"#;
-
-const LABWC_THEMERC: &str = r#"border.width: 1
-window.titlebar.padding.width: 6
-window.titlebar.padding.height: 2
-window.active.border.color: #89b4fa
-window.inactive.border.color: #313244
-window.active.title.bg: Solid
-window.active.title.bg.color: #1e1e2e
-window.inactive.title.bg: Solid
-window.inactive.title.bg.color: #181825
-window.active.label.text.color: #cdd6f4
-window.inactive.label.text.color: #a6adc8
-window.label.text.justify: left
-window.button.width: 26
-window.button.height: 26
-window.button.spacing: 4
-window.active.button.unpressed.image.color: #cdd6f4
-window.inactive.button.unpressed.image.color: #6c7086
-"#;
 
 pub fn is_pid_alive(pid: i32) -> bool {
     if pid <= 0 {
@@ -142,51 +82,6 @@ fn cleanup_nested_sockets() {
                 let _ = fs::remove_file(entry.path());
             }
         }
-    }
-}
-
-fn ensure_labwc_config() -> Result<PathBuf, String> {
-    let dir = labwc_cfg_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed creating labwc config dir: {e}"))?;
-    fs::write(dir.join("rc.xml"), LABWC_RC_XML).map_err(|e| format!("rc.xml write failed: {e}"))?;
-    fs::write(dir.join("themerc-override"), LABWC_THEMERC)
-        .map_err(|e| format!("themerc write failed: {e}"))?;
-    Ok(dir)
-}
-
-fn desk_binary_path() -> Option<PathBuf> {
-    let local = project_root().join("bin").join("amice-desk");
-    if local.is_file() {
-        return Some(local);
-    }
-    find_in_path("amice-desk")
-}
-
-fn select_compositor(requested: Option<&str>) -> &'static str {
-    let pref = requested
-        .map(|s| s.trim().to_lowercase())
-        .or_else(|| {
-            std::env::var("AMICE_COMPOSITOR")
-                .ok()
-                .map(|s| s.trim().to_lowercase())
-        })
-        .unwrap_or_default();
-    if pref == "cage" {
-        return "cage";
-    }
-    if pref == "labwc" {
-        return if find_in_path("labwc").is_some() { "labwc" } else { "cage" };
-    }
-    if matches!(pref.as_str(), "amice-desk" | "desk" | "amice") && desk_binary_path().is_some() {
-        return "amice-desk";
-    }
-    if desk_binary_path().is_some() {
-        return "amice-desk";
-    }
-    if find_in_path("labwc").is_some() {
-        "labwc"
-    } else {
-        "cage"
     }
 }
 
@@ -253,7 +148,7 @@ fn start_keyring(bus_address: &str) -> Result<Value, String> {
     }))
 }
 
-fn start_notifier(bus_address: &str, log_path: &Path) -> Result<Value, String> {
+fn start_notifier(bus_address: &str, log_path: &std::path::Path) -> Result<Value, String> {
     let local_bin = project_root().join("bin").join("amice");
     let exe = if local_bin.is_file() {
         local_bin
@@ -457,7 +352,15 @@ pub fn display_status_with_windows() -> Value {
                 .get("socket")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
-            let win_snap = list_windows(sock.as_deref(), false);
+            if let Some(dstate) = crate::desk::state(sock.as_deref()) {
+                if let Some(ac) = dstate.get("agent_control") {
+                    obj.insert("agent_control".to_string(), ac.clone());
+                }
+                if let Some(mode) = dstate.get("agent_control_mode") {
+                    obj.insert("agent_control_mode".to_string(), mode.clone());
+                }
+            }
+            let win_snap = list_windows(sock.as_deref());
             obj.insert(
                 "windows".to_string(),
                 json!({
@@ -507,7 +410,7 @@ pub fn register_launched_app(argv: &[String], meta: &Value) {
     }
 }
 
-pub fn start(command: Option<Vec<String>>, session_id: Option<&str>, compositor: Option<&str>) -> Value {
+pub fn start(command: Option<Vec<String>>, session_id: Option<&str>) -> Value {
     ensure_storage_dirs();
     let cur = status();
     if cur.get("running").and_then(Value::as_bool) == Some(true) {
@@ -579,7 +482,14 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>, compositor:
     };
 
     let hw = host_wayland();
-    let comp_name = select_compositor(compositor);
+    let comp_name = "amice-desk";
+    let Some(desk_bin) = desk_binary_path() else {
+        terminate_pid(a11y_pid);
+        terminate_pg(notify_pid);
+        terminate_pg(keyring_pid);
+        terminate_pid(Some(bus_pid));
+        return json!({"ok": false, "error": "amice-desk binary not found (build desk/ first)"});
+    };
     let mut comp_env: HashMap<String, String> = std::env::vars().collect();
     comp_env.extend(prepared.env.clone());
     comp_env.insert("WAYLAND_DISPLAY".to_string(), hw.clone());
@@ -589,47 +499,17 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>, compositor:
         comp_env.insert("AMICE_PRIVATE_A11Y_ADDRESS".to_string(), aa.to_string());
     }
     comp_env.remove("DISPLAY");
+    comp_env.insert(
+        "AMICE_ROOT".to_string(),
+        project_root().to_string_lossy().to_string(),
+    );
 
-    let (comp_cmd, log_path) = if comp_name == "amice-desk" {
-        let bin = desk_binary_path()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "amice-desk".to_string());
-        comp_env.insert(
-            "AMICE_ROOT".to_string(),
-            project_root().to_string_lossy().to_string(),
-        );
-        let mut c = vec![bin];
-        if !is_builtin_shell {
-            c.push("-s".to_string());
-            c.push(shell_join(&prepared.argv));
-        }
-        (c, logs_dir().join("amice-desk.out"))
-    } else if comp_name == "labwc" {
-        let cfg_dir = match ensure_labwc_config() {
-            Ok(c) => c,
-            Err(e) => {
-                terminate_pid(a11y_pid);
-                terminate_pg(notify_pid);
-                terminate_pg(keyring_pid);
-                terminate_pid(Some(bus_pid));
-                return json!({"ok": false, "error": e});
-            }
-        };
-        (
-            vec![
-                "labwc".to_string(),
-                "-C".to_string(),
-                cfg_dir.to_string_lossy().to_string(),
-                "-s".to_string(),
-                shell_join(&prepared.argv),
-            ],
-            logs_dir().join("labwc.out"),
-        )
-    } else {
-        let mut c = vec!["cage".to_string(), "--".to_string()];
-        c.extend(prepared.argv.clone());
-        (c, logs_dir().join("cage.out"))
-    };
+    let mut comp_cmd = vec![desk_bin.to_string_lossy().to_string()];
+    if !is_builtin_shell {
+        comp_cmd.push("-s".to_string());
+        comp_cmd.push(shell_join(&prepared.argv));
+    }
+    let log_path = logs_dir().join("amice-desk.out");
 
     let log_out = match OpenOptions::new().create(true).append(true).open(&log_path) {
         Ok(f) => f,
@@ -715,8 +595,6 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>, compositor:
     });
     if let Ok(txt) = serde_json::to_string_pretty(&state) {
         let _ = fs::write(state_file(), txt);
-        crate::wayland::reset_pointer_pos();
-        crate::hud::reset();
     }
 
     json!({
@@ -737,7 +615,7 @@ pub fn launch_app(command: &str) -> Value {
     let cmd = parse_command(command);
     let st = status();
     if st.get("running").and_then(Value::as_bool) != Some(true) {
-        return start(Some(cmd), None, None);
+        return start(Some(cmd), None);
     }
 
     let socket = st.get("socket").and_then(Value::as_str).unwrap_or("wayland-1");

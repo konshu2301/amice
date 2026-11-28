@@ -23,7 +23,7 @@ use ttf_parser::{Face, OutlineBuilder};
 
 use crate::desk::apps::{
     decode_raster_rgba, liquid_glass_frame_path, load_pointer_svg, render_svg_at_size,
-    resize_rgba_triangle, rounded_rect_path, search_apps, CATEGORIES, DesktopApp, DockPinEntry,
+    resize_rgba_triangle, rounded_rect_path, search_apps, CATEGORIES, DesktopEntry,
     HostSync, IconCache,
 };
 
@@ -89,23 +89,58 @@ struct GridTileMeta {
 }
 
 /// Structured UI node exported by `ShellUi` into `desk-<socket>.json` for agents.
+#[derive(serde::Serialize)]
 pub struct ShellUiElement {
     pub kind: &'static str,
     pub role: &'static str,
     pub name: String,
+    #[serde(skip)]
     pub rect: Rectangle<i32, Logical>,
     pub selected: bool,
     pub focused: bool,
     pub in_viewport: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub window_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub activated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub minimized: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub categories: Option<String>,
+    #[serde(skip)]
     pub bg: &'static str,
+    #[serde(skip)]
     pub fg: &'static str,
+    #[serde(skip)]
     pub border: &'static str,
+}
+
+impl ShellUiElement {
+    /// A plain, on-screen dock-coloured button; callers override what differs.
+    fn button(kind: &'static str, name: String, rect: Rectangle<i32, Logical>) -> Self {
+        Self {
+            kind,
+            role: "button",
+            name,
+            rect,
+            selected: false,
+            focused: false,
+            in_viewport: true,
+            value: None,
+            app_id: None,
+            window_id: None,
+            activated: None,
+            minimized: None,
+            categories: None,
+            bg: "#06281e",
+            fg: "#f4f9f1",
+            border: "#9cc677",
+        }
+    }
 }
 
 struct CachedGlyph {
@@ -693,50 +728,29 @@ impl ShellUi {
     }
 
     /// Structured metadata for all shell controls, categories, tiles, and dock entries.
-    pub fn detailed_elements(&self, apps: &[DesktopApp]) -> Vec<ShellUiElement> {
+    pub fn detailed_elements(&self, apps: &[DesktopEntry]) -> Vec<ShellUiElement> {
         let mut out = Vec::new();
 
         if self.grid_visible {
             for h in &self.grid_hits {
                 match &h.hit {
                     UiHit::SearchBar => out.push(ShellUiElement {
-                        kind: "search_bar",
                         role: "text",
-                        name: "Search".to_string(),
-                        rect: h.rect,
-                        selected: false,
                         focused: self.search_focused,
-                        in_viewport: true,
                         value: Some(self.search_text.clone()),
-                        app_id: None,
-                        window_id: None,
-                        activated: None,
-                        minimized: None,
-                        categories: None,
                         bg: "#06241c",
-                        fg: "#f4f9f1",
                         border: if self.search_focused { "#9cc677" } else { "#5e8f64" },
+                        ..ShellUiElement::button("search_bar", "Search".to_string(), h.rect)
                     }),
                     UiHit::Category(i) => {
-                        if let Some((lbl, _)) = CATEGORIES.get(*i) {
+                        if let Some((label, _)) = CATEGORIES.get(*i) {
                             let active = *i == self.selected_category;
                             out.push(ShellUiElement {
-                                kind: "category",
-                                role: "button",
-                                name: (*lbl).to_string(),
-                                rect: h.rect,
                                 selected: active,
-                                focused: false,
-                                in_viewport: true,
-                                value: None,
-                                app_id: None,
-                                window_id: None,
-                                activated: None,
-                                minimized: None,
-                                categories: None,
                                 bg: if active { "#9cc677" } else { "#06241c" },
                                 fg: if active { "#06241a" } else { "#c6e0ce" },
                                 border: if active { "#f4d772" } else { "#9cc677" },
+                                ..ShellUiElement::button("category", (*label).to_string(), h.rect)
                             });
                         }
                     }
@@ -745,24 +759,13 @@ impl ShellUi {
             }
             for tile in &self.grid_tiles {
                 if let Some(app) = apps.get(tile.app_idx) {
-                    let cats = (!app.categories.is_empty()).then(|| app.categories.join(","));
                     out.push(ShellUiElement {
-                        kind: "app_tile",
-                        role: "button",
-                        name: app.name.clone(),
-                        rect: tile.rect,
-                        selected: false,
-                        focused: false,
                         in_viewport: tile.in_viewport,
-                        value: None,
                         app_id: Some(app.id.clone()),
-                        window_id: None,
-                        activated: None,
-                        minimized: None,
-                        categories: cats,
+                        categories: (!app.categories.is_empty()).then(|| app.categories.join(",")),
                         bg: "#06261c",
-                        fg: "#f4f9f1",
                         border: "#0e5744",
+                        ..ShellUiElement::button("app_tile", app.name.clone(), tile.rect)
                     });
                 }
             }
@@ -777,22 +780,8 @@ impl ShellUi {
                         _ => None,
                     });
                     out.push(ShellUiElement {
-                        kind: "dock_pin",
-                        role: "button",
-                        name: format!("Dock: {tip}"),
-                        rect: h.rect,
-                        selected: false,
-                        focused: false,
-                        in_viewport: true,
-                        value: None,
                         app_id,
-                        window_id: None,
-                        activated: None,
-                        minimized: None,
-                        categories: None,
-                        bg: "#06281e",
-                        fg: "#f4f9f1",
-                        border: "#9cc677",
+                        ..ShellUiElement::button("dock_pin", format!("Dock: {tip}"), h.rect)
                     });
                 }
                 UiHit::DockWindow(wid) => {
@@ -805,41 +794,20 @@ impl ShellUi {
                         .unwrap_or_else(|| (String::new(), tip.clone(), false, false));
                     let label = if !title.is_empty() { title } else if !app_id.is_empty() { app_id.clone() } else { tip };
                     out.push(ShellUiElement {
-                        kind: "dock_window",
-                        role: "button",
-                        name: format!("Window: {label}"),
-                        rect: h.rect,
                         selected: act && !min,
-                        focused: false,
-                        in_viewport: true,
-                        value: None,
                         app_id: (!app_id.is_empty()).then_some(app_id),
                         window_id: Some(*wid),
                         activated: Some(act),
                         minimized: Some(min),
-                        categories: None,
                         bg: if act && !min { "#0e5744" } else if min { "#051b14" } else { "#06261c" },
-                        fg: "#f4f9f1",
                         border: if act && !min { "#9cc677" } else { "#5e8f64" },
+                        ..ShellUiElement::button("dock_window", format!("Window: {label}"), h.rect)
                     });
                 }
                 UiHit::DockGridToggle => out.push(ShellUiElement {
-                    kind: "dock_toggle",
-                    role: "button",
-                    name: "Show Applications".to_string(),
-                    rect: h.rect,
                     selected: self.grid_visible,
-                    focused: false,
-                    in_viewport: true,
-                    value: None,
-                    app_id: None,
-                    window_id: None,
-                    activated: None,
-                    minimized: None,
-                    categories: None,
                     bg: if self.grid_visible { "#4e9a07" } else { "#06281e" },
-                    fg: "#f4f9f1",
-                    border: "#9cc677",
+                    ..ShellUiElement::button("dock_toggle", "Show Applications".to_string(), h.rect)
                 }),
                 _ => {}
             }
@@ -877,7 +845,7 @@ impl ShellUi {
         None
     }
 
-    pub fn top_search_match<'a>(&self, all_apps: &'a [DesktopApp]) -> Option<&'a DesktopApp> {
+    pub fn top_search_match<'a>(&self, all_apps: &'a [DesktopEntry]) -> Option<&'a DesktopEntry> {
         let cat = CATEGORIES.get(self.selected_category).map(|c| c.1).unwrap_or("");
         search_apps(all_apps, &self.search_text, cat, 1).into_iter().next()
     }
@@ -904,7 +872,7 @@ impl ShellUi {
     pub fn layout_and_render(
         &mut self,
         output_size: Size<i32, Logical>,
-        all_apps: &[DesktopApp],
+        all_apps: &[DesktopEntry],
         host: &HostSync,
         icons: &mut IconCache,
     ) -> bool {
@@ -933,14 +901,14 @@ impl ShellUi {
         &mut self,
         screen_w: i32,
         screen_h: i32,
-        all_apps: &[DesktopApp],
+        all_apps: &[DesktopEntry],
         host: &HostSync,
         icons: &mut IconCache,
     ) {
         self.dock_entries.clear();
-        let by_id: HashMap<&str, &DesktopApp> = all_apps.iter().map(|a| (a.id.as_str(), a)).collect();
+        let by_id: HashMap<&str, &DesktopEntry> = all_apps.iter().map(|a| (a.id.as_str(), a)).collect();
 
-        let pins: Vec<DockPinEntry> = host.pins().to_vec();
+        let pins: Vec<DesktopEntry> = host.pins().to_vec();
         let mut pin_idx = 0usize;
         if !pins.is_empty() {
             for p in pins {
@@ -1164,7 +1132,7 @@ impl ShellUi {
         self.dock_pending = Some((pixmap.width() as i32, pixmap.height() as i32, pixmap.take()));
     }
 
-    fn rebuild_grid(&mut self, screen_w: i32, all_apps: &[DesktopApp], icons: &mut IconCache) {
+    fn rebuild_grid(&mut self, screen_w: i32, all_apps: &[DesktopEntry], icons: &mut IconCache) {
         let grid_h = self.grid_height.max(160);
         let mut pixmap = Pixmap::new(screen_w as u32, grid_h as u32).unwrap();
         self.grid_hits.clear();
@@ -1346,7 +1314,7 @@ impl ShellUi {
                 let col = (idx_in_matches as i32) % cols;
                 let tx = start_x + col * (tile_w + col_gap);
                 let ty = (area_top as f32 + 12.0 + (row * (tile_h + row_gap)) as f32 - self.scroll_y).round() as i32;
-                let app_idx = ((*app as *const DesktopApp as usize) - ptr_base) / std::mem::size_of::<DesktopApp>();
+                let app_idx = ((*app as *const DesktopEntry as usize) - ptr_base) / std::mem::size_of::<DesktopEntry>();
                 let clipped_top = ty.max(area_top);
                 let clipped_bottom = (ty + tile_h).min(grid_h);
                 let in_viewport = ty + tile_h >= area_top && ty <= grid_h && clipped_bottom > clipped_top;

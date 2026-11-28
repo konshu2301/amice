@@ -1,6 +1,7 @@
 //! Core compositor & desktop state, Wayland protocol handlers, focus/grab routing,
 //! window management, popups, clipboard, and input handling.
 
+use serde_json::{Value, json};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState, Keycode};
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
@@ -73,7 +74,7 @@ use smithay::{
 use xkbcommon::xkb::Keysym;
 
 use crate::desk::apps::{
-    desktop_dir_snapshot, launch_app, load_installed_applications, DesktopApp, HostSync, IconCache,
+    desktop_dir_snapshot, launch_app, load_installed_applications, DesktopEntry, HostSync, IconCache,
 };
 use crate::desk::ui::{
     DockWindowInfo, PointerAndHudRenderer, ShellUi, SsdRenderer, TitlebarHit, UiHit,
@@ -366,7 +367,7 @@ pub struct DeskState {
     pub needs_keymap_restore: bool,
 
     // Pure-Rust desktop shell & host integration
-    pub all_apps: Vec<DesktopApp>,
+    pub all_apps: Vec<DesktopEntry>,
     pub dir_snapshot: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
     pub last_dir_check: std::time::Instant,
     pub host_sync: HostSync,
@@ -434,14 +435,12 @@ pub fn is_rect_occluded(
     rem.is_empty()
 }
 
-fn push_rect_json(out: &mut String, r: Rectangle<i32, Logical>) {
-    use std::fmt::Write;
-    let _ = write!(out, "[{},{},{},{}]", r.loc.x, r.loc.y, r.size.w, r.size.h);
+fn rect_json(r: Rectangle<i32, Logical>) -> [i32; 4] {
+    [r.loc.x, r.loc.y, r.size.w, r.size.h]
 }
 
-fn push_center_json(out: &mut String, r: Rectangle<i32, Logical>) {
-    use std::fmt::Write;
-    let _ = write!(out, "[{},{}]", r.loc.x + r.size.w / 2, r.loc.y + r.size.h / 2);
+fn center_json(r: Rectangle<i32, Logical>) -> [i32; 2] {
+    [r.loc.x + r.size.w / 2, r.loc.y + r.size.h / 2]
 }
 
 impl DeskState {
@@ -720,26 +719,51 @@ impl DeskState {
         }
     }
 
+    fn window_json(
+        &self,
+        mw: &ManagedWindow,
+        bbox: Rectangle<i32, Logical>,
+        frame_bbox: Rectangle<i32, Logical>,
+        client_size: smithay::utils::Size<i32, Logical>,
+        z_order: i32,
+        occluded: bool,
+    ) -> Value {
+        let (title, app_id) = Self::window_meta(mw);
+        let decorated = mw.has_ssd && !mw.minimized && !mw.maximized && !mw.fullscreen;
+        let controls: Vec<Value> = decorated
+            .then(|| SsdRenderer::controls(bbox.loc, client_size))
+            .into_iter()
+            .flatten()
+            .map(|(kind, name, role, rect)| {
+                json!({
+                    "kind": kind, "name": name, "role": role,
+                    "bbox": rect_json(rect), "center": center_json(rect),
+                })
+            })
+            .collect();
+        json!({
+            "id": mw.id,
+            "app_id": app_id,
+            "title": title,
+            "bbox": rect_json(bbox),
+            "frame_bbox": rect_json(frame_bbox),
+            "client_size": [client_size.w, client_size.h],
+            "z_order": z_order,
+            "activated": self.active_win_id == Some(mw.id) && !mw.minimized,
+            "minimized": mw.minimized,
+            "maximized": mw.maximized,
+            "fullscreen": mw.fullscreen,
+            "has_ssd": mw.has_ssd,
+            "occluded": occluded,
+            "controls": controls,
+        })
+    }
+
     pub fn build_state_json(&self) -> String {
-        use std::fmt::Write;
         let out_sz = self.output_size();
-        let px = self.pointer_loc.x.round() as i32;
-        let py = self.pointer_loc.y.round() as i32;
-
-        struct VisWin<'a> {
-            mw: &'a ManagedWindow,
-            title: String,
-            app_id: String,
-            bbox: Rectangle<i32, Logical>,
-            frame_bbox: Rectangle<i32, Logical>,
-            loc: Point<i32, Logical>,
-            client_size: smithay::utils::Size<i32, Logical>,
-            z_order: usize,
-            occluded: bool,
-        }
-
-        let mut visible: Vec<VisWin<'_>> = Vec::new();
-        let mut popups_list: Vec<(u64, Rectangle<i32, Logical>)> = Vec::new();
+        let mut windows: Vec<Value> = Vec::new();
+        let mut listed: Vec<u64> = Vec::new();
+        let mut popups: Vec<Value> = Vec::new();
         let mut upper_blockers: Vec<Rectangle<i32, Logical>> = Vec::new();
 
         // Visible windows stacked top-to-bottom (`space.elements().rev()`).
@@ -775,246 +799,90 @@ impl DeskState {
                     let psz = popup.geometry().size;
                     if psz.w > 0 && psz.h > 0 {
                         let pr = Rectangle::new((loc.x + rel.x, loc.y + rel.y).into(), psz);
-                        popups_list.push((mw.id, pr));
+                        popups.push(json!({
+                            "window_id": mw.id, "bbox": rect_json(pr), "center": center_json(pr),
+                        }));
                         upper_blockers.push(pr);
                     }
                 }
             }
 
-            let z_order = visible.len();
-            let (title, app_id) = Self::window_meta(mw);
-            visible.push(VisWin {
-                mw,
-                title,
-                app_id,
-                bbox,
-                frame_bbox,
-                loc,
-                client_size,
-                z_order,
-                occluded,
-            });
+            let z_order = windows.len() as i32;
+            windows.push(self.window_json(mw, bbox, frame_bbox, client_size, z_order, occluded));
+            listed.push(mw.id);
             upper_blockers.push(frame_bbox);
         }
 
-        let (grid_vis, search_text, search_focused, cat_name, scroll_y, max_scroll_y, total_matches) =
-            self.ui.grid_snapshot();
-
-        let mut text = String::with_capacity(4096);
-        let _ = write!(
-            text,
-            "{{\"output\":{{\"width\":{},\"height\":{}}},\"pointer\":[{},{}],\"active_window_id\":",
-            out_sz.w, out_sz.h, px, py
-        );
-        match self.active_win_id {
-            Some(id) => {
-                let _ = write!(text, "{id}");
-            }
-            None => text.push_str("null"),
-        }
-        let _ = write!(
-            text,
-            ",\"agent_control\":{},\"agent_control_mode\":\"{}\"",
-            self.agent_control.active,
-            self.agent_control.mode_str()
-        );
-        text.push_str(",\"grid\":{\"visible\":");
-        let _ = write!(text, "{grid_vis},\"search_text\":");
-        crate::desk::json::push_quoted(&mut text, search_text);
-        let _ = write!(text, ",\"search_focused\":{search_focused},\"category\":");
-        crate::desk::json::push_quoted(&mut text, cat_name);
-        let _ = write!(
-            text,
-            ",\"scroll_y\":{:.1},\"max_scroll_y\":{:.1},\"total_matches\":{}}}",
-            scroll_y, max_scroll_y, total_matches
-        );
-        text.push_str(
-            ",\"theme\":{\"background\":\"#063428\",\"surface\":\"#06241c\",\"accent\":\"#9cc677\",\"foreground\":\"#f4f9f1\",\"border\":\"#9cc677\"}",
-        );
-
-        text.push_str(",\"windows\":[");
-        let mut first_win = true;
-        let active_id = self.active_win_id;
-        let write_win_entry = |out: &mut String,
-                               mw: &ManagedWindow,
-                               title: &str,
-                               app_id: &str,
-                               bbox: Rectangle<i32, Logical>,
-                               frame_bbox: Rectangle<i32, Logical>,
-                               client_size: smithay::utils::Size<i32, Logical>,
-                               loc: Point<i32, Logical>,
-                               z_order: i32,
-                               occluded: bool| {
-            out.push_str("{\"id\":");
-            let _ = write!(out, "{},\"app_id\":", mw.id);
-            crate::desk::json::push_quoted(out, app_id);
-            out.push_str(",\"title\":");
-            crate::desk::json::push_quoted(out, title);
-            out.push_str(",\"bbox\":");
-            push_rect_json(out, bbox);
-            out.push_str(",\"frame_bbox\":");
-            push_rect_json(out, frame_bbox);
-            let _ = write!(
-                out,
-                ",\"client_size\":[{},{}],\"z_order\":{},\"activated\":{},\"minimized\":{},\"maximized\":{},\"fullscreen\":{},\"has_ssd\":{},\"occluded\":{},\"controls\":[",
-                client_size.w,
-                client_size.h,
-                z_order,
-                active_id == Some(mw.id) && !mw.minimized,
-                mw.minimized,
-                mw.maximized,
-                mw.fullscreen,
-                mw.has_ssd,
-                occluded
-            );
-            if mw.has_ssd && !mw.minimized && !mw.maximized && !mw.fullscreen {
-                for (ci, (kind, name, role, rect)) in
-                    SsdRenderer::controls(loc, client_size).into_iter().enumerate()
-                {
-                    if ci > 0 {
-                        out.push(',');
-                    }
-                    let _ = write!(
-                        out,
-                        "{{\"kind\":\"{kind}\",\"name\":\"{name}\",\"role\":\"{role}\",\"bbox\":"
-                    );
-                    push_rect_json(out, rect);
-                    out.push_str(",\"center\":");
-                    push_center_json(out, rect);
-                    out.push('}');
-                }
-            }
-            out.push_str("]}");
-        };
-
-        for vw in &visible {
-            if !first_win {
-                text.push(',');
-            }
-            first_win = false;
-            write_win_entry(
-                &mut text,
-                vw.mw,
-                &vw.title,
-                &vw.app_id,
-                vw.bbox,
-                vw.frame_bbox,
-                vw.client_size,
-                vw.loc,
-                vw.z_order as i32,
-                vw.occluded,
-            );
-        }
         for mw in &self.windows {
-            if !mw.window.alive() || visible.iter().any(|vw| vw.mw.id == mw.id) {
+            if !mw.window.alive() || listed.contains(&mw.id) {
                 continue;
             }
-            let (title, app_id) = Self::window_meta(mw);
-            let csz = mw.window.geometry().size;
             let zero = Rectangle::new((0, 0).into(), (0, 0).into());
-            if !first_win {
-                text.push(',');
-            }
-            first_win = false;
-            write_win_entry(
-                &mut text,
-                mw,
-                &title,
-                &app_id,
-                zero,
-                zero,
-                csz,
-                (0, 0).into(),
-                -1,
-                false,
-            );
+            let size = mw.window.geometry().size;
+            windows.push(self.window_json(mw, zero, zero, size, -1, false));
         }
 
-        text.push_str("],\"popups\":[");
-        for (pi, (wid, pr)) in popups_list.iter().enumerate() {
-            if pi > 0 {
-                text.push(',');
-            }
-            let _ = write!(text, "{{\"window_id\":{wid},\"bbox\":");
-            push_rect_json(&mut text, *pr);
-            text.push_str(",\"center\":");
-            push_center_json(&mut text, *pr);
-            text.push('}');
-        }
+        let shell: Vec<Value> = self
+            .ui
+            .detailed_elements(&self.all_apps)
+            .into_iter()
+            .enumerate()
+            .map(|(id, el)| {
+                let occluded = el.in_viewport && is_rect_occluded(el.rect, &upper_blockers);
+                let states: Vec<&str> = [
+                    ("VISIBLE", true),
+                    ("SHOWING", el.in_viewport && !occluded),
+                    ("SENSITIVE", true),
+                    ("FOCUSABLE", true),
+                    ("FOCUSED", el.focused),
+                    ("EDITABLE", el.role == "text"),
+                    ("SELECTED", el.selected),
+                    ("ACTIVE", el.activated == Some(true) && el.minimized != Some(true)),
+                    ("MINIMIZED", el.minimized == Some(true)),
+                    ("OCCLUDED", occluded),
+                ]
+                .into_iter()
+                .filter_map(|(name, on)| on.then_some(name))
+                .collect();
+                let mut node = json!(el);
+                node["id"] = json!(id);
+                node["bbox"] = json!(rect_json(el.rect));
+                node["center"] = json!(center_json(el.rect));
+                node["occluded"] = json!(occluded);
+                node["states"] = json!(states);
+                node["colors"] = json!({"background": el.bg, "foreground": el.fg, "border": el.border});
+                node
+            })
+            .collect();
 
-        text.push_str("],\"shell\":[");
-        for (i, el) in self.ui.detailed_elements(&self.all_apps).into_iter().enumerate() {
-            if i > 0 {
-                text.push(',');
-            }
-            let occluded = el.in_viewport && is_rect_occluded(el.rect, &upper_blockers);
-            let _ = write!(
-                text,
-                "{{\"id\":{i},\"kind\":\"{}\",\"role\":\"{}\",\"name\":",
-                el.kind, el.role
-            );
-            crate::desk::json::push_quoted(&mut text, &el.name);
-            text.push_str(",\"bbox\":");
-            push_rect_json(&mut text, el.rect);
-            text.push_str(",\"center\":");
-            push_center_json(&mut text, el.rect);
-            let _ = write!(
-                text,
-                ",\"in_viewport\":{},\"occluded\":{},\"selected\":{},\"focused\":{}",
-                el.in_viewport, occluded, el.selected, el.focused
-            );
-            if let Some(ref val) = el.value {
-                text.push_str(",\"value\":");
-                crate::desk::json::push_quoted(&mut text, val);
-            }
-            if let Some(ref app_id) = el.app_id {
-                text.push_str(",\"app_id\":");
-                crate::desk::json::push_quoted(&mut text, app_id);
-            }
-            if let Some(wid) = el.window_id {
-                let _ = write!(text, ",\"window_id\":{wid}");
-            }
-            if let Some(act) = el.activated {
-                let _ = write!(text, ",\"activated\":{act}");
-            }
-            if let Some(min) = el.minimized {
-                let _ = write!(text, ",\"minimized\":{min}");
-            }
-            if let Some(ref cats) = el.categories {
-                text.push_str(",\"categories\":");
-                crate::desk::json::push_quoted(&mut text, cats);
-            }
-            text.push_str(",\"states\":[\"VISIBLE\"");
-            if el.in_viewport && !occluded {
-                text.push_str(",\"SHOWING\"");
-            }
-            text.push_str(",\"SENSITIVE\",\"FOCUSABLE\"");
-            if el.focused {
-                text.push_str(",\"FOCUSED\"");
-            }
-            if el.role == "text" {
-                text.push_str(",\"EDITABLE\"");
-            }
-            if el.selected {
-                text.push_str(",\"SELECTED\"");
-            }
-            if el.activated == Some(true) && el.minimized != Some(true) {
-                text.push_str(",\"ACTIVE\"");
-            }
-            if el.minimized == Some(true) {
-                text.push_str(",\"MINIMIZED\"");
-            }
-            if occluded {
-                text.push_str(",\"OCCLUDED\"");
-            }
-            let _ = write!(
-                text,
-                "],\"colors\":{{\"background\":\"{}\",\"foreground\":\"{}\",\"border\":\"{}\"}}}}",
-                el.bg, el.fg, el.border
-            );
-        }
-        text.push_str("]}");
-        text
+        let (grid_vis, search_text, search_focused, category, scroll_y, max_scroll_y, total_matches) =
+            self.ui.grid_snapshot();
+        let tenths = |v: f32| (f64::from(v) * 10.0).round() / 10.0;
+
+        json!({
+            "output": {"width": out_sz.w, "height": out_sz.h},
+            "pointer": [self.pointer_loc.x.round() as i32, self.pointer_loc.y.round() as i32],
+            "active_window_id": self.active_win_id,
+            "agent_control": self.agent_control.active,
+            "agent_control_mode": self.agent_control.mode_str(),
+            "grid": {
+                "visible": grid_vis,
+                "search_text": search_text,
+                "search_focused": search_focused,
+                "category": category,
+                "scroll_y": tenths(scroll_y),
+                "max_scroll_y": tenths(max_scroll_y),
+                "total_matches": total_matches,
+            },
+            "theme": {
+                "background": "#063428", "surface": "#06241c", "accent": "#9cc677",
+                "foreground": "#f4f9f1", "border": "#9cc677",
+            },
+            "windows": windows,
+            "popups": popups,
+            "shell": shell,
+        })
+        .to_string()
     }
 
     /// Write window geometry and rich shell UI details where the amice control plane reads them.

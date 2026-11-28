@@ -13,7 +13,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
-use crate::desk::json;
+pub use crate::launcher::DesktopEntry;
 use crate::paths::{find_in_path, project_root, storage_dir};
 
 pub const DEFAULT_DESKTOP: &str = "ubuntu:GNOME";
@@ -28,31 +28,6 @@ pub const CATEGORIES: &[(&str, &str)] = &[
     ("System", "System"),
     ("Utilities", "Utility"),
 ];
-
-#[derive(Debug, Clone)]
-pub struct DesktopApp {
-    pub id: String,
-    pub name: String,
-    pub generic_name: String,
-    pub comment: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub icon: String,
-    pub wm_class: String,
-    pub categories: Vec<String>,
-    pub keywords: Vec<String>,
-    pub terminal: bool,
-    pub desktop_file: PathBuf,
-}
-
-#[derive(Debug, Clone)]
-pub struct DockPinEntry {
-    pub id: String,
-    pub name: String,
-    pub icon: String,
-    pub args: Vec<String>,
-    pub exec: String,
-}
 
 pub fn assets_dir() -> PathBuf {
     project_root().join("assets")
@@ -188,7 +163,7 @@ fn split_exec_args(raw: &str) -> Vec<String> {
     args
 }
 
-pub fn parse_desktop_file(file_path: &Path, desktops: &HashSet<String>) -> Option<DesktopApp> {
+pub fn parse_desktop_file(file_path: &Path, desktops: &HashSet<String>) -> Option<DesktopEntry> {
     let raw = fs::read_to_string(file_path).ok()?;
     let mut in_entry = false;
     let mut data: HashMap<String, String> = HashMap::new();
@@ -227,7 +202,10 @@ pub fn parse_desktop_file(file_path: &Path, desktops: &HashSet<String>) -> Optio
     let command = args.first()?.clone();
     let id = file_path.file_stem()?.to_str()?.to_string();
 
-    Some(DesktopApp {
+    let exec = args.iter().map(|a| shell_quote_arg(a)).collect::<Vec<_>>().join(" ");
+
+    Some(DesktopEntry {
+        exec,
         id,
         name,
         generic_name: data.get("GenericName").cloned().unwrap_or_default(),
@@ -247,14 +225,14 @@ pub fn parse_desktop_file(file_path: &Path, desktops: &HashSet<String>) -> Optio
         terminal: data
             .get("Terminal")
             .is_some_and(|s| s.eq_ignore_ascii_case("true")),
-        desktop_file: file_path.to_path_buf(),
+        desktop_file: file_path.to_string_lossy().into_owned(),
     })
 }
 
-pub fn load_installed_applications() -> Vec<DesktopApp> {
+pub fn load_installed_applications() -> Vec<DesktopEntry> {
     let desktops = current_desktops();
     let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut apps: Vec<DesktopApp> = Vec::new();
+    let mut apps: Vec<DesktopEntry> = Vec::new();
 
     for dir in get_desktop_search_dirs() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -283,17 +261,17 @@ pub fn load_installed_applications() -> Vec<DesktopApp> {
 }
 
 pub fn search_apps<'a>(
-    all_apps: &'a [DesktopApp],
+    all_apps: &'a [DesktopEntry],
     query: &str,
     category: &str,
     limit: usize,
-) -> Vec<&'a DesktopApp> {
+) -> Vec<&'a DesktopEntry> {
     let q = query.trim().to_lowercase();
     let q_norm = q.replace([' ', '-', '_'], "");
     let cat_q = category.trim().to_lowercase();
     let is_short = q.chars().count() <= 2;
 
-    let mut scored: Vec<(i32, &'a DesktopApp)> = Vec::new();
+    let mut scored: Vec<(i32, &'a DesktopEntry)> = Vec::new();
     for app in all_apps {
         if !cat_q.is_empty()
             && !app
@@ -362,7 +340,7 @@ pub struct HostSync {
     cached_wallpaper: Option<PathBuf>,
     last_check: Instant,
     dock_mtime: Option<SystemTime>,
-    cached_pins: Vec<DockPinEntry>,
+    cached_pins: Vec<DesktopEntry>,
 }
 
 impl HostSync {
@@ -438,7 +416,7 @@ impl HostSync {
         &self.cached_favorites
     }
 
-    pub fn pins(&self) -> &[DockPinEntry] {
+    pub fn pins(&self) -> &[DesktopEntry] {
         &self.cached_pins
     }
 
@@ -447,23 +425,11 @@ impl HostSync {
     }
 }
 
-fn load_dock_json(path: &Path) -> Vec<DockPinEntry> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Some(items) = json::parse(&raw).and_then(|v| v.as_array().map(|a| a.to_vec())) else {
-        return Vec::new();
-    };
-    items
-        .into_iter()
-        .map(|obj| DockPinEntry {
-            id: obj.get_str("id"),
-            name: obj.get_str("name"),
-            icon: obj.get_str("icon"),
-            args: obj.get_str_vec("args"),
-            exec: obj.get_str("exec"),
-        })
-        .collect()
+fn load_dock_json(path: &Path) -> Vec<DesktopEntry> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
 }
 
 fn resolve_wallpaper_with_host(host_wall: Option<&Path>) -> Option<PathBuf> {
@@ -567,7 +533,7 @@ pub struct IconCache {
 }
 
 impl IconCache {
-    pub fn new(apps: &[DesktopApp]) -> Self {
+    pub fn new(apps: &[DesktopEntry]) -> Self {
         let mut cache = Self {
             cache: HashMap::new(),
             icon_index: build_icon_file_index(),
@@ -577,7 +543,7 @@ impl IconCache {
         cache
     }
 
-    pub fn rebuild_app_lookup(&mut self, apps: &[DesktopApp]) {
+    pub fn rebuild_app_lookup(&mut self, apps: &[DesktopEntry]) {
         self.app_lookup.clear();
         let mut add = |key: &str, icon: &str| {
             let k = norm_app_key(key);
@@ -598,7 +564,7 @@ impl IconCache {
         for app in apps {
             add(&app.id, &app.icon);
             add(&app.wm_class, &app.icon);
-            if let Some(stem) = app.desktop_file.file_stem().and_then(|s| s.to_str()) {
+            if let Some(stem) = Path::new(&app.desktop_file).file_stem().and_then(|s| s.to_str()) {
                 add(stem, &app.icon);
             }
             if let Some(bin) = Path::new(&app.command).file_name().and_then(|s| s.to_str()) {
@@ -1310,17 +1276,6 @@ fn nix_setsid() {
     }
 }
 
-fn push_str_array(out: &mut String, items: &[String]) {
-    out.push('[');
-    for (i, s) in items.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        json::push_quoted(out, s);
-    }
-    out.push(']');
-}
-
 fn shell_quote_arg(s: &str) -> String {
     if !s.is_empty()
         && s.chars()
@@ -1332,65 +1287,20 @@ fn shell_quote_arg(s: &str) -> String {
     }
 }
 
-/// Serialize application catalog entries as JSON matching the `DesktopEntry` schema.
-pub fn push_apps_json(
-    out: &mut String,
-    apps: &[&DesktopApp],
-    total_installed: usize,
-    query: &str,
-    category: &str,
-) {
-    use std::fmt::Write;
-    let _ = write!(
-        out,
-        "{{\"ok\":true,\"query\":"
-    );
-    json::push_quoted(out, query);
-    out.push_str(",\"category\":");
-    json::push_quoted(out, category);
-    let _ = write!(
-        out,
-        ",\"count\":{},\"total_installed\":{},\"applications\":[",
-        apps.len(),
-        total_installed
-    );
-    for (i, app) in apps.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let exec = app
-            .args
-            .iter()
-            .map(|a| shell_quote_arg(a))
-            .collect::<Vec<_>>()
-            .join(" ");
-        out.push_str("{\"id\":");
-        json::push_quoted(out, &app.id);
-        out.push_str(",\"name\":");
-        json::push_quoted(out, &app.name);
-        out.push_str(",\"generic_name\":");
-        json::push_quoted(out, &app.generic_name);
-        out.push_str(",\"comment\":");
-        json::push_quoted(out, &app.comment);
-        out.push_str(",\"exec\":");
-        json::push_quoted(out, &exec);
-        out.push_str(",\"command\":");
-        json::push_quoted(out, &app.command);
-        out.push_str(",\"args\":");
-        push_str_array(out, &app.args);
-        out.push_str(",\"icon\":");
-        json::push_quoted(out, &app.icon);
-        out.push_str(",\"wm_class\":");
-        json::push_quoted(out, &app.wm_class);
-        out.push_str(",\"categories\":");
-        push_str_array(out, &app.categories);
-        out.push_str(",\"keywords\":");
-        push_str_array(out, &app.keywords);
-        let _ = write!(out, ",\"terminal\":{},\"desktop_file\":", app.terminal);
-        json::push_quoted(out, &app.desktop_file.to_string_lossy());
-        out.push('}');
+/// The reply to an application query (`amice desk --apps` and the `apps` ctl op).
+pub fn apps_reply(apps: &[&DesktopEntry], total_installed: usize, query: &str, category: &str) -> String {
+    #[derive(serde::Serialize)]
+    struct Reply<'a> {
+        ok: bool,
+        query: &'a str,
+        category: &'a str,
+        count: usize,
+        total_installed: usize,
+        applications: &'a [&'a DesktopEntry],
     }
-    out.push_str("]}");
+    let count = apps.len();
+    let reply = Reply { ok: true, query, category, count, total_installed, applications: apps };
+    serde_json::to_string(&reply).unwrap_or_default()
 }
 
 #[cfg(test)]

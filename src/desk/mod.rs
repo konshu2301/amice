@@ -3,10 +3,9 @@
 //! native Wayland+EGL host window, tiny-skia/ttf-parser/resvg shell UI,
 //! GPU-resident shell textures, SSD decorations, rounded corners, and clipboard.
 
-mod apps;
+pub mod apps;
 mod ctl;
 mod host;
-mod json;
 mod state;
 mod ui;
 mod wlr;
@@ -118,9 +117,7 @@ fn parse_args(args_vec: Vec<String>) -> Result<CliArgs, i32> {
         }
         let all = apps::load_installed_applications();
         let matches = apps::search_apps(&all, &query, &category, limit);
-        let mut out = String::with_capacity(4096);
-        apps::push_apps_json(&mut out, &matches, all.len(), &query, &category);
-        println!("{out}");
+        println!("{}", apps::apps_reply(&matches, all.len(), &query, &category));
         return Err(0);
     }
 

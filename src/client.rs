@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::colors::RgbFrame;
 use crate::display::status;
-use crate::paths::{amice_binary, runtime_dir};
+use crate::paths::runtime_dir;
 
 /// Resolve the active `amice-desk` socket name, or explain why control/state is unavailable.
 fn active_desk_socket(socket: Option<&str>) -> Result<String, Value> {
@@ -445,8 +445,8 @@ pub fn capture_screen_rgb(socket: Option<&str>) -> Result<RgbFrame, String> {
     })
 }
 
-/// Query installed desktop applications from running `amice-desk` (or one-shot CLI offline).
-pub fn apps_query(query: &str, category: &str, limit: usize, refresh: bool) -> Value {
+/// Query installed applications from the running desktop, if there is one.
+pub fn apps_query(query: &str, category: &str, limit: usize, refresh: bool) -> Option<Value> {
     let req = json!({
         "op": "apps",
         "query": query,
@@ -454,25 +454,7 @@ pub fn apps_query(query: &str, category: &str, limit: usize, refresh: bool) -> V
         "limit": limit.max(1),
         "refresh": refresh,
     });
-    if let Ok(val) = ctl_send_ok(None, &req, 1500) {
-        return val;
-    }
-    let mut cmd = std::process::Command::new(amice_binary());
-    cmd.args([
-        "desk",
-        "--apps",
-        "--query",
-        query,
-        "--category",
-        category,
-        "--limit",
-        &limit.max(1).to_string(),
-    ]);
-    match cmd.output() {
-        Ok(out) if out.status.success() => serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|_| json!({"ok": false, "applications": []})),
-        _ => json!({"ok": false, "applications": []}),
-    }
+    ctl_send_ok(None, &req, 1500).ok()
 }
 
 #[cfg(test)]

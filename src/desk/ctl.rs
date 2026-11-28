@@ -1,7 +1,7 @@
 //! Lightweight non-blocking JSON-over-Unix-socket control plane for `amice-desk`.
 //! Listens on `$XDG_RUNTIME_DIR/amice/ctl-<socket>.sock` and executes direct
 //! compositor actions (`state`, `move`, `click`, `scroll`, `text`, `key`, `window`,
-//! `shell`, `launch`, `screenshot`) using `crate::desk::json` and `DeskState` directly.
+//! `shell`, `launch`, `screenshot`) using `DeskState` directly.
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
@@ -12,12 +12,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use smithay::backend::input::{AxisSource, ButtonState, KeyState};
+use serde_json::{Value, json};
 use smithay::utils::Point;
 
 use crate::desk::apps::{
-    launch_app, load_installed_applications, push_apps_json, search_apps, CATEGORIES,
+    apps_reply, launch_app, load_installed_applications, search_apps, CATEGORIES,
 };
-use crate::desk::json::{self, JsonVal};
 use crate::desk::state::DeskState;
 
 pub struct PendingScreenshot {
@@ -101,12 +101,12 @@ impl CtlServer {
             return;
         }
         let trimmed = line.trim();
-        let Some(val) = json::parse(trimmed) else {
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             send_err(stream, "invalid JSON");
             return;
         };
-        let op = val.get_str("op");
-        match op.as_str() {
+        let op = text_of(&val, "op");
+        match op {
             "state" => {
                 state.sync_external_state();
                 state.publish_state();
@@ -117,7 +117,7 @@ impl CtlServer {
                 let _ = s.flush();
             }
             "screenshot" => {
-                let raw_path = val.get_str("path");
+                let raw_path = text_of(&val, "path");
                 let path = if raw_path.is_empty() {
                     std::env::var_os("XDG_RUNTIME_DIR")
                         .map(PathBuf::from)
@@ -127,11 +127,8 @@ impl CtlServer {
                 } else {
                     PathBuf::from(raw_path)
                 };
-                let include_cursor = val
-                    .get("cursor")
-                    .and_then(JsonVal::as_bool)
-                    .unwrap_or(true);
-                let raw_rgb = val.get_str("format").eq_ignore_ascii_case("rgb");
+                let include_cursor = val["cursor"].as_bool().unwrap_or(true);
+                let raw_rgb = text_of(&val, "format").eq_ignore_ascii_case("rgb");
                 state.needs_redraw = true;
                 self.pending_screenshots.push(PendingScreenshot {
                     stream,
@@ -141,7 +138,7 @@ impl CtlServer {
                 });
             }
             _ => {
-                let reply = self.dispatch_action(&op, &val, state, last_draw);
+                let reply = self.dispatch_action(op, &val, state, last_draw);
                 let mut s = stream;
                 let _ = s.write_all(reply.as_bytes());
                 let _ = s.write_all(b"\n");
@@ -153,7 +150,7 @@ impl CtlServer {
     fn dispatch_action(
         &self,
         op: &str,
-        val: &JsonVal,
+        val: &Value,
         state: &mut DeskState,
         last_draw: &mut Instant,
     ) -> String {
@@ -166,26 +163,26 @@ impl CtlServer {
         }
         match op {
             "move" => {
-                let x = val.get("x").and_then(JsonVal::as_f64).unwrap_or(state.pointer_loc.x);
-                let y = val.get("y").and_then(JsonVal::as_f64).unwrap_or(state.pointer_loc.y);
+                let x = val["x"].as_f64().unwrap_or(state.pointer_loc.x);
+                let y = val["y"].as_f64().unwrap_or(state.pointer_loc.y);
                 state.handle_pointer_motion_abs(Point::from((x, y)), now);
                 *last_draw = Instant::now();
-                format!("{{\"ok\":true,\"pointer\":[{:.0},{:.0}]}}", x, y)
+                json!({"ok": true, "pointer": [x.round() as i64, y.round() as i64]}).to_string()
             }
             "click" => {
                 if let (Some(x), Some(y)) = (
-                    val.get("x").and_then(JsonVal::as_f64),
-                    val.get("y").and_then(JsonVal::as_f64),
+                    val["x"].as_f64(),
+                    val["y"].as_f64(),
                 ) {
                     state.handle_pointer_motion_abs(Point::from((x, y)), now);
                     now = now.wrapping_add(1);
                 }
-                let btn = match val.get_str("button").as_str() {
+                let btn = match text_of(val, "button") {
                     "right" => 0x111,
                     "middle" => 0x112,
                     _ => 0x110,
                 };
-                let count = val.get("count").and_then(JsonVal::as_i64).unwrap_or(1).clamp(1, 3);
+                let count = int_of(val, "count").unwrap_or(1).clamp(1, 3);
                 for _ in 0..count {
                     state.handle_pointer_button(btn, ButtonState::Pressed, now);
                     now = now.wrapping_add(5);
@@ -195,14 +192,12 @@ impl CtlServer {
                 state.sync_external_state();
                 state.publish_state();
                 *last_draw = Instant::now();
-                format!(
-                    "{{\"ok\":true,\"clicked\":[{:.0},{:.0}]}}",
-                    state.pointer_loc.x, state.pointer_loc.y
-                )
+                let at = state.pointer_loc.to_i32_round::<i32>();
+                json!({"ok": true, "clicked": [at.x, at.y]}).to_string()
             }
             "scroll" => {
-                let dx = val.get("dx").and_then(JsonVal::as_f64).unwrap_or(0.0);
-                let dy = val.get("dy").and_then(JsonVal::as_f64).unwrap_or(0.0);
+                let dx = val["dx"].as_f64().unwrap_or(0.0);
+                let dy = val["dy"].as_f64().unwrap_or(0.0);
                 let disc_x = dx.round() as i32;
                 let disc_y = dy.round() as i32;
                 state.handle_pointer_axis(
@@ -216,11 +211,11 @@ impl CtlServer {
                 state.sync_external_state();
                 state.publish_state();
                 *last_draw = Instant::now();
-                "{\"ok\":true}".to_string()
+                ok_reply()
             }
             "text" => {
-                let text = val.get_str("text");
-                state.ptr_hud.show_text(&text);
+                let text = text_of(val, "text");
+                state.ptr_hud.show_text(text);
                 let mut non_ascii: Vec<char> = Vec::new();
                 for ch in text.chars() {
                     if let Some((evdev, shift)) = ascii_to_evdev(ch) {
@@ -248,44 +243,32 @@ impl CtlServer {
                 state.sync_external_state();
                 state.publish_state();
                 *last_draw = Instant::now();
-                let mut out = String::from("{\"ok\":true,\"typed\":");
-                json::push_quoted(&mut out, &text);
-                out.push('}');
-                out
+                json!({"ok": true, "typed": text}).to_string()
             }
             "key" => {
-                let combo = val.get_str("combo");
-                if !send_key_combo(state, &combo, now) {
+                let combo = text_of(val, "combo");
+                if !send_key_combo(state, combo, now) {
                     return err_json("unknown key combo");
                 }
-                state.ptr_hud.show_combo(&combo);
+                state.ptr_hud.show_combo(combo);
                 state.sync_external_state();
                 state.publish_state();
                 *last_draw = Instant::now();
-                let mut out = String::from("{\"ok\":true,\"combo\":");
-                json::push_quoted(&mut out, &combo);
-                out.push('}');
-                out
+                json!({"ok": true, "combo": combo}).to_string()
             }
             "window" => {
-                let action = val.get_str("action");
+                let action = text_of(val, "action");
                 if action == "minimize_all" {
                     let ids = state.minimize_all_windows();
                     state.sync_external_state();
                     state.publish_state();
                     *last_draw = Instant::now();
-                    let ids_json: Vec<String> = ids.iter().map(ToString::to_string).collect();
-                    return format!(
-                        "{{\"ok\":true,\"action\":\"minimize_all\",\"affected_ids\":[{}]}}",
-                        ids_json.join(",")
-                    );
+                    return json!({"ok": true, "action": "minimize_all", "affected_ids": ids}).to_string();
                 }
-                let wid = val
-                    .get("id")
-                    .and_then(JsonVal::as_i64)
+                let wid = int_of(val, "id")
                     .map(|n| n as u64)
                     .or_else(|| {
-                        let app_q = val.get_str("app").to_lowercase();
+                        let app_q = text_of(val, "app").to_lowercase();
                         if app_q.is_empty() {
                             state.active_win_id
                         } else {
@@ -300,7 +283,7 @@ impl CtlServer {
                 let Some(id) = wid else {
                     return err_json("window not found");
                 };
-                match action.as_str() {
+                match action {
                     "focus" | "activate" => state.focus_window(id),
                     "minimize" => state.set_window_minimized(id, true),
                     "unminimize" => state.set_window_minimized(id, false),
@@ -319,10 +302,10 @@ impl CtlServer {
                 state.sync_external_state();
                 state.publish_state();
                 *last_draw = Instant::now();
-                format!("{{\"ok\":true,\"window_id\":{id},\"action\":\"{action}\"}}")
+                json!({"ok": true, "window_id": id, "action": action}).to_string()
             }
             "shell" => {
-                match val.get_str("action").as_str() {
+                match text_of(val, "action") {
                     "toggle_grid" => state.ui.toggle_grid(),
                     "show_grid" if !state.ui.grid_visible => state.ui.toggle_grid(),
                     "hide_grid" if state.ui.grid_visible => state.ui.toggle_grid(),
@@ -331,13 +314,13 @@ impl CtlServer {
                         if !state.ui.grid_visible {
                             state.ui.toggle_grid();
                         }
-                        state.ui.search_text = val.get_str("query");
+                        state.ui.search_text = text_of(val, "query").to_string();
                         state.ui.search_focused = true;
                         state.ui.scroll_y = 0.0;
                         state.ui.mark_grid_dirty();
                     }
                     "category" => {
-                        let cat = val.get_str("category").to_lowercase();
+                        let cat = text_of(val, "category").to_lowercase();
                         if let Some(idx) = CATEGORIES.iter().position(|(lbl, _)| lbl.eq_ignore_ascii_case(&cat)) {
                             state.ui.selected_category = idx;
                             state.ui.scroll_y = 0.0;
@@ -352,36 +335,33 @@ impl CtlServer {
                 state.sync_external_state();
                 state.publish_state();
                 *last_draw = Instant::now();
-                "{\"ok\":true}".to_string()
+                ok_reply()
             }
             "launch" => {
                 let target = {
-                    let c = val.get_str("command");
-                    if !c.is_empty() { c } else { val.get_str("app") }
+                    let c = text_of(val, "command");
+                    if !c.is_empty() { c } else { text_of(val, "app") }
                 };
                 if target.trim().is_empty() {
                     return err_json("missing command or app");
                 }
-                if let Some(app) = search_apps(&state.all_apps, &target, "", 1).into_iter().next() {
+                if let Some(app) = search_apps(&state.all_apps, target, "", 1).into_iter().next() {
                     launch_app(&app.args, &state.socket_name);
-                    let mut out = String::from("{\"ok\":true,\"launched\":");
-                    json::push_quoted(&mut out, &app.name);
-                    out.push('}');
-                    out
+                    json!({"ok": true, "launched": app.name}).to_string()
                 } else {
                     let parts: Vec<String> = target.split_whitespace().map(ToString::to_string).collect();
                     launch_app(&parts, &state.socket_name);
-                    "{\"ok\":true}".to_string()
+                    ok_reply()
                 }
             }
             "agent" => {
-                let action = val.get_str("action");
-                match action.as_str() {
+                let action = text_of(val, "action");
+                match action {
                     "take" => state.set_agent_control(true),
                     "release" => state.set_agent_control(false),
                     "auto" => state.engage_agent_control(),
                     "status" | "" => {
-                        if let Some(active) = val.get("active").and_then(JsonVal::as_bool) {
+                        if let Some(active) = val["active"].as_bool() {
                             state.set_agent_control(active);
                         }
                     }
@@ -389,33 +369,28 @@ impl CtlServer {
                 }
                 let active = state.is_agent_controlled();
                 *last_draw = Instant::now();
-                format!(
-                    "{{\"ok\":true,\"agent_control\":{},\"explicit_hold\":{},\"mode\":\"{}\"}}",
-                    active,
-                    state.agent_control.explicit_hold,
-                    state.agent_control.mode_str()
-                )
+                json!({
+                    "ok": true,
+                    "agent_control": active,
+                    "explicit_hold": state.agent_control.explicit_hold,
+                    "mode": state.agent_control.mode_str(),
+                })
+                .to_string()
             }
             "apps" => {
-                let query = val.get_str("query");
-                let category = val.get_str("category");
-                let limit = val
-                    .get("limit")
-                    .and_then(JsonVal::as_i64)
+                let query = text_of(val, "query");
+                let category = text_of(val, "category");
+                let limit = int_of(val, "limit")
                     .unwrap_or(50)
                     .clamp(1, 500) as usize;
-                let refresh = val
-                    .get("refresh")
-                    .and_then(JsonVal::as_bool)
+                let refresh = val["refresh"].as_bool()
                     .unwrap_or(false);
                 if refresh {
                     state.all_apps = load_installed_applications();
                     state.ui.mark_grid_dirty();
                 }
-                let matches = search_apps(&state.all_apps, &query, &category, limit);
-                let mut out = String::with_capacity(4096);
-                push_apps_json(&mut out, &matches, state.all_apps.len(), &query, &category);
-                out
+                let matches = search_apps(&state.all_apps, query, category, limit);
+                apps_reply(&matches, state.all_apps.len(), query, category)
             }
             _ => err_json("unknown op"),
         }
@@ -484,29 +459,33 @@ pub fn write_screenshot_reply(
         Ok(sz)
     })();
 
-    let msg = match write_res {
-        Ok(sz) => {
-            let mut s = format!("{{\"ok\":true,\"width\":{width},\"height\":{height},\"bytes\":{sz},\"path\":");
-            json::push_quoted(&mut s, &pending.path.to_string_lossy());
-            s.push_str("}\n");
-            s
-        }
-        Err(e) => {
-            let mut s = String::from("{\"ok\":false,\"error\":");
-            json::push_quoted(&mut s, &e);
-            s.push_str("}\n");
-            s
-        }
+    let mut msg = match write_res {
+        Ok(sz) => json!({
+            "ok": true, "width": width, "height": height, "bytes": sz,
+            "path": pending.path.to_string_lossy(),
+        })
+        .to_string(),
+        Err(e) => err_json(&e),
     };
+    msg.push('\n');
     let _ = stream.write_all(msg.as_bytes());
     let _ = stream.flush();
 }
 
+fn text_of<'a>(val: &'a Value, key: &str) -> &'a str {
+    val[key].as_str().unwrap_or("")
+}
+
+fn int_of(val: &Value, key: &str) -> Option<i64> {
+    val[key].as_f64().map(|n| n.round() as i64)
+}
+
+fn ok_reply() -> String {
+    json!({"ok": true}).to_string()
+}
+
 fn err_json(msg: &str) -> String {
-    let mut s = String::from("{\"ok\":false,\"error\":");
-    json::push_quoted(&mut s, msg);
-    s.push('}');
-    s
+    json!({"ok": false, "error": msg}).to_string()
 }
 
 fn send_err(mut stream: UnixStream, msg: &str) {

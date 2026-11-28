@@ -9,6 +9,7 @@ use goblin::elf::Elf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::desk::apps;
 use crate::paths::{
     ensure_storage_dirs, find_in_path, profiles_dir, project_root, resolve_utf8_lang, state_file,
     storage_dir,
@@ -552,11 +553,14 @@ pub fn search_applications(
     limit: usize,
     force_refresh: bool,
 ) -> Vec<DesktopEntry> {
-    let val = crate::client::apps_query(query, category, limit, force_refresh);
-    val.get("applications")
-        .cloned()
-        .and_then(|arr| serde_json::from_value::<Vec<DesktopEntry>>(arr).ok())
-        .unwrap_or_default()
+    match crate::client::apps_query(query, category, limit, force_refresh) {
+        Some(mut reply) => serde_json::from_value(reply["applications"].take()).unwrap_or_default(),
+        None => {
+            let all = apps::load_installed_applications();
+            let found = apps::search_apps(&all, query, category, limit.clamp(1, 2000));
+            found.into_iter().cloned().collect()
+        }
+    }
 }
 
 pub fn resolve_desktop_entry(name_query: &str) -> Option<Vec<String>> {

@@ -2,13 +2,36 @@
 
 #[derive(Debug, Clone)]
 pub enum JsonVal {
-    Other,
+    Null,
+    Bool(bool),
+    Num(f64),
     Str(String),
     Arr(Vec<JsonVal>),
     Obj(Vec<(String, JsonVal)>),
 }
 
 impl JsonVal {
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            JsonVal::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonVal::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            JsonVal::Num(n) => Some(n.round() as i64),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             JsonVal::Str(s) => Some(s.as_str()),
@@ -108,12 +131,14 @@ impl<'a> Parser<'a> {
             b'"' => Some(JsonVal::Str(self.string()?)),
             b'{' => self.object(),
             b'[' => self.array(),
-            b't' if self.eat(b"true") => Some(JsonVal::Other),
-            b'f' if self.eat(b"false") => Some(JsonVal::Other),
-            b'n' if self.eat(b"null") => Some(JsonVal::Other),
+            b't' if self.eat(b"true") => Some(JsonVal::Bool(true)),
+            b'f' if self.eat(b"false") => Some(JsonVal::Bool(false)),
+            b'n' if self.eat(b"null") => Some(JsonVal::Null),
             b'-' | b'0'..=b'9' => {
+                let start = self.i;
                 self.number()?;
-                Some(JsonVal::Other)
+                let s = std::str::from_utf8(&self.b[start..self.i]).ok()?;
+                Some(JsonVal::Num(s.parse().ok()?))
             }
             _ => None,
         }
@@ -285,6 +310,8 @@ mod tests {
         let hud = parse(r#"{"kind":"keys","keys":["Ctrl","Shift","\u21B5"],"ok":true,"n":null}"#).unwrap();
         assert_eq!(hud.get_str("kind"), "keys");
         assert_eq!(hud.get_str_vec("keys"), vec!["Ctrl", "Shift", "\u{21B5}"]);
+        assert_eq!(hud.get("ok").and_then(JsonVal::as_bool), Some(true));
+        assert!((arr[0].get("ignored").and_then(JsonVal::as_f64).unwrap() - 0.015).abs() < 1e-6);
 
         let mut quoted = String::new();
         push_quoted(&mut quoted, "a\"b\\c\n\x01");

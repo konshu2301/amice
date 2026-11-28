@@ -8,7 +8,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
@@ -23,10 +22,10 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke,
 use ttf_parser::{Face, OutlineBuilder};
 
 use crate::apps::{
-    decode_raster_rgba, load_pointer_svg, resize_rgba_triangle, rounded_rect_path, search_apps,
-    CATEGORIES, DesktopApp, DockPinEntry, HostSync, IconCache,
+    decode_raster_rgba, liquid_glass_frame_path, load_pointer_svg, render_svg_at_size,
+    resize_rgba_triangle, rounded_rect_path, search_apps, CATEGORIES, DesktopApp, DockPinEntry,
+    HostSync, IconCache,
 };
-use crate::json;
 
 pub const SSD_TITLEBAR_HEIGHT: i32 = 28;
 pub const SSD_BORDER: i32 = 1;
@@ -63,6 +62,7 @@ pub struct DockWindowInfo {
 enum DockEntry {
     Pinned {
         idx: usize,
+        app_id: String,
         name: String,
         icon: String,
         args: Vec<String>,
@@ -79,6 +79,33 @@ struct HitRect {
     rect: Rectangle<i32, Logical>,
     hit: UiHit,
     tooltip: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct GridTileMeta {
+    app_idx: usize,
+    rect: Rectangle<i32, Logical>,
+    in_viewport: bool,
+}
+
+/// Structured UI node exported by `ShellUi` into `desk-<socket>.json` for agents.
+pub struct ShellUiElement {
+    pub kind: &'static str,
+    pub role: &'static str,
+    pub name: String,
+    pub rect: Rectangle<i32, Logical>,
+    pub selected: bool,
+    pub focused: bool,
+    pub in_viewport: bool,
+    pub value: Option<String>,
+    pub app_id: Option<String>,
+    pub window_id: Option<u64>,
+    pub activated: Option<bool>,
+    pub minimized: Option<bool>,
+    pub categories: Option<String>,
+    pub bg: &'static str,
+    pub fg: &'static str,
+    pub border: &'static str,
 }
 
 struct CachedGlyph {
@@ -220,7 +247,7 @@ impl FontSet {
             paint.set_color_rgba8(255, 255, 255, 255);
             paint.anti_alias = true;
             pix.fill_path(&path, &paint, FillRule::Winding, SkiaTransform::identity(), None);
-            let cov = pix.data().chunks_exact(4).map(|p| p[3]).collect();
+            let cov = pix.data().as_chunks::<4>().0.iter().map(|p| p[3]).collect();
             Some(CachedGlyph {
                 xmin: x0,
                 ymin: y0,
@@ -239,6 +266,7 @@ impl FontSet {
         self.glyphs.borrow_mut().insert((bold, ch, sz_key), entry);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &self,
         pixmap: &mut Pixmap,
@@ -355,15 +383,13 @@ fn fill_round_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, 
 
 fn stroke_round_rect(
     pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    rect: [f32; 4],
     r: f32,
     width: f32,
     rgba: [u8; 4],
     dashed: bool,
 ) {
+    let [x, y, w, h] = rect;
     let mut pb = PathBuilder::new();
     rounded_rect_path(&mut pb, x, y, w, h, r);
     if let Some(path) = pb.finish() {
@@ -382,8 +408,10 @@ fn stroke_round_rect(
 }
 
 fn blit_pixmap(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32, opacity: f32) {
-    let mut paint = PixmapPaint::default();
-    paint.opacity = opacity;
+    let paint = PixmapPaint {
+        opacity,
+        ..PixmapPaint::default()
+    };
     dst.draw_pixmap(
         x,
         y,
@@ -394,18 +422,7 @@ fn blit_pixmap(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32, opacity: f32) {
     );
 }
 
-/// Spell out the key symbols the main font has no glyph for.
-fn key_name(label: &str) -> &str {
-    match label {
-        "\u{21B5}" => "Enter",
-        "\u{232B}" => "Backspace",
-        "\u{2326}" => "Delete",
-        "\u{21E5}" => "Tab",
-        other => other,
-    }
-}
-
-/// Wallpaper aspect-fill renderer backed by a GPU texture (no retained CPU copy).
+/// Wallpaper aspect-fill & liquid-glass frame overlay renderer backed by GPU textures.
 pub struct WallpaperRenderer {
     src_path: Option<PathBuf>,
     src_mtime: Option<SystemTime>,
@@ -413,6 +430,11 @@ pub struct WallpaperRenderer {
     pub pending_upload: Option<(i32, i32, Vec<u8>)>,
     pub texture: Option<TextureBuffer<GlesTexture>>,
     pub fallback_buf: SolidColorBuffer,
+    frame_path: Option<PathBuf>,
+    frame_mtime: Option<SystemTime>,
+    frame_last_size: (i32, i32),
+    pub frame_pending: Option<(i32, i32, Vec<u8>)>,
+    pub frame_texture: Option<TextureBuffer<GlesTexture>>,
 }
 
 impl WallpaperRenderer {
@@ -425,32 +447,53 @@ impl WallpaperRenderer {
             texture: None,
             fallback_buf: SolidColorBuffer::new(
                 (1280, 720),
-                Color32F::new(10.0 / 255.0, 28.0 / 255.0, 66.0 / 255.0, 1.0),
+                Color32F::new(6.0 / 255.0, 52.0 / 255.0, 40.0 / 255.0, 1.0),
             ),
+            frame_path: None,
+            frame_mtime: None,
+            frame_last_size: (0, 0),
+            frame_pending: None,
+            frame_texture: None,
         }
     }
 
-    pub fn ensure(&mut self, path: Option<&PathBuf>, size: Size<i32, Logical>, _scrim: bool) {
+    pub fn ensure(&mut self, path: Option<&PathBuf>, size: Size<i32, Logical>, _scrim: bool, load_frame: bool) {
         self.fallback_buf.resize(size);
-        let mtime = path.and_then(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
-        let p_owned = path.cloned();
-        if p_owned == self.src_path && mtime == self.src_mtime && (size.w, size.h) == self.last_size {
-            return;
-        }
-        self.src_path = p_owned.clone();
-        self.src_mtime = mtime;
-        self.last_size = (size.w, size.h);
         let w = size.w.max(1) as u32;
         let h = size.h.max(1) as u32;
-        if let Some((sw, sh, src_rgba)) = p_owned.as_deref().and_then(decode_raster_rgba) {
-            let mut rgba = resize_rgba_triangle(&src_rgba, sw, sh, w, h, true);
-            for px in rgba.chunks_exact_mut(4) {
-                px[3] = 255;
+
+        let mtime = path.and_then(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+        let p_owned = path.cloned();
+        if p_owned != self.src_path || mtime != self.src_mtime || (size.w, size.h) != self.last_size {
+            self.src_path = p_owned.clone();
+            self.src_mtime = mtime;
+            self.last_size = (size.w, size.h);
+            if let Some((sw, sh, src_rgba)) = p_owned.as_deref().and_then(decode_raster_rgba) {
+                let mut rgba = resize_rgba_triangle(&src_rgba, sw, sh, w, h, true);
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+                self.pending_upload = Some((w as i32, h as i32, rgba));
+            } else {
+                self.pending_upload = None;
+                self.texture = None;
             }
-            self.pending_upload = Some((w as i32, h as i32, rgba));
-        } else {
-            self.pending_upload = None;
-            self.texture = None;
+        }
+
+        if load_frame || self.frame_texture.is_some() {
+            let fp = liquid_glass_frame_path();
+            let fm = fp.as_deref().and_then(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+            if fp != self.frame_path || fm != self.frame_mtime || (size.w, size.h) != self.frame_last_size {
+                self.frame_path = fp.clone();
+                self.frame_mtime = fm;
+                self.frame_last_size = (size.w, size.h);
+                if let Some(pix) = fp.as_deref().and_then(|p| render_svg_at_size(p, w, h)) {
+                    self.frame_pending = Some((w as i32, h as i32, pix.take()));
+                } else {
+                    self.frame_pending = None;
+                    self.frame_texture = None;
+                }
+            }
         }
     }
 }
@@ -472,6 +515,7 @@ pub struct ShellUi {
     last_size: Size<i32, Logical>,
 
     grid_hits: Vec<HitRect>,
+    grid_tiles: Vec<GridTileMeta>,
     dock_hits: Vec<HitRect>,
     dock_entries: Vec<DockEntry>,
     last_window_snap: Vec<(u64, String, String, bool, bool)>,
@@ -502,6 +546,7 @@ impl ShellUi {
             dock_dirty: true,
             last_size: Size::from((0, 0)),
             grid_hits: Vec::new(),
+            grid_tiles: Vec::new(),
             dock_hits: Vec::new(),
             dock_entries: Vec::new(),
             last_window_snap: Vec::new(),
@@ -510,7 +555,7 @@ impl ShellUi {
             grid_height: 620,
             scrim_buf: SolidColorBuffer::new(
                 (1280, 720),
-                Color32F::new(8.0 / 255.0 * 0.36, 13.0 / 255.0 * 0.36, 28.0 / 255.0 * 0.36, 0.36),
+                Color32F::new(6.0 / 255.0 * 0.36, 36.0 / 255.0 * 0.36, 26.0 / 255.0 * 0.36, 0.36),
             ),
             dock_pending: None,
             dock_texture: None,
@@ -647,24 +692,173 @@ impl ShellUi {
         None
     }
 
-    /// The shell's clickable items as (role, name, rect, selected), for the agent.
-    pub fn elements(&self, apps: &[DesktopApp]) -> Vec<(&'static str, String, Rectangle<i32, Logical>, bool)> {
-        let grid = self.grid_hits.iter().filter(|_| self.grid_visible);
-        grid.chain(self.dock_hits.iter())
-            .filter_map(|h| {
-                let tip = || h.tooltip.clone().unwrap_or_default();
-                let (role, name, selected) = match &h.hit {
-                    UiHit::SearchBar => ("text", "Search".to_string(), false),
-                    UiHit::Category(i) => ("button", CATEGORIES.get(*i)?.0.to_string(), *i == self.selected_category),
-                    UiHit::AppTile(i) => ("button", apps.get(*i)?.name.clone(), false),
-                    UiHit::DockPinned(_) => ("button", format!("Dock: {}", tip()), false),
-                    UiHit::DockWindow(_) => ("button", format!("Window: {}", tip()), false),
-                    UiHit::DockGridToggle => ("button", "Show Applications".to_string(), self.grid_visible),
-                    UiHit::GridBackground => return None,
-                };
-                Some((role, name, h.rect, selected))
-            })
-            .collect()
+    /// Structured metadata for all shell controls, categories, tiles, and dock entries.
+    pub fn detailed_elements(&self, apps: &[DesktopApp]) -> Vec<ShellUiElement> {
+        let mut out = Vec::new();
+
+        if self.grid_visible {
+            for h in &self.grid_hits {
+                match &h.hit {
+                    UiHit::SearchBar => out.push(ShellUiElement {
+                        kind: "search_bar",
+                        role: "text",
+                        name: "Search".to_string(),
+                        rect: h.rect,
+                        selected: false,
+                        focused: self.search_focused,
+                        in_viewport: true,
+                        value: Some(self.search_text.clone()),
+                        app_id: None,
+                        window_id: None,
+                        activated: None,
+                        minimized: None,
+                        categories: None,
+                        bg: "#06241c",
+                        fg: "#f4f9f1",
+                        border: if self.search_focused { "#9cc677" } else { "#5e8f64" },
+                    }),
+                    UiHit::Category(i) => {
+                        if let Some((lbl, _)) = CATEGORIES.get(*i) {
+                            let active = *i == self.selected_category;
+                            out.push(ShellUiElement {
+                                kind: "category",
+                                role: "button",
+                                name: (*lbl).to_string(),
+                                rect: h.rect,
+                                selected: active,
+                                focused: false,
+                                in_viewport: true,
+                                value: None,
+                                app_id: None,
+                                window_id: None,
+                                activated: None,
+                                minimized: None,
+                                categories: None,
+                                bg: if active { "#9cc677" } else { "#06241c" },
+                                fg: if active { "#06241a" } else { "#c6e0ce" },
+                                border: if active { "#f4d772" } else { "#9cc677" },
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for tile in &self.grid_tiles {
+                if let Some(app) = apps.get(tile.app_idx) {
+                    let cats = (!app.categories.is_empty()).then(|| app.categories.join(","));
+                    out.push(ShellUiElement {
+                        kind: "app_tile",
+                        role: "button",
+                        name: app.name.clone(),
+                        rect: tile.rect,
+                        selected: false,
+                        focused: false,
+                        in_viewport: tile.in_viewport,
+                        value: None,
+                        app_id: Some(app.id.clone()),
+                        window_id: None,
+                        activated: None,
+                        minimized: None,
+                        categories: cats,
+                        bg: "#06261c",
+                        fg: "#f4f9f1",
+                        border: "#0e5744",
+                    });
+                }
+            }
+        }
+
+        for h in &self.dock_hits {
+            let tip = h.tooltip.clone().unwrap_or_default();
+            match &h.hit {
+                UiHit::DockPinned(pin_idx) => {
+                    let app_id = self.dock_entries.iter().find_map(|e| match e {
+                        DockEntry::Pinned { idx, app_id, .. } if *idx == *pin_idx => Some(app_id.clone()),
+                        _ => None,
+                    });
+                    out.push(ShellUiElement {
+                        kind: "dock_pin",
+                        role: "button",
+                        name: format!("Dock: {tip}"),
+                        rect: h.rect,
+                        selected: false,
+                        focused: false,
+                        in_viewport: true,
+                        value: None,
+                        app_id,
+                        window_id: None,
+                        activated: None,
+                        minimized: None,
+                        categories: None,
+                        bg: "#06281e",
+                        fg: "#f4f9f1",
+                        border: "#9cc677",
+                    });
+                }
+                UiHit::DockWindow(wid) => {
+                    let win_info = self.dock_entries.iter().find_map(|e| match e {
+                        DockEntry::Window { info, .. } if info.id == *wid => Some(info),
+                        _ => None,
+                    });
+                    let (app_id, title, act, min) = win_info
+                        .map(|w| (w.app_id.clone(), w.title.clone(), w.activated, w.minimized))
+                        .unwrap_or_else(|| (String::new(), tip.clone(), false, false));
+                    let label = if !title.is_empty() { title } else if !app_id.is_empty() { app_id.clone() } else { tip };
+                    out.push(ShellUiElement {
+                        kind: "dock_window",
+                        role: "button",
+                        name: format!("Window: {label}"),
+                        rect: h.rect,
+                        selected: act && !min,
+                        focused: false,
+                        in_viewport: true,
+                        value: None,
+                        app_id: (!app_id.is_empty()).then_some(app_id),
+                        window_id: Some(*wid),
+                        activated: Some(act),
+                        minimized: Some(min),
+                        categories: None,
+                        bg: if act && !min { "#0e5744" } else if min { "#051b14" } else { "#06261c" },
+                        fg: "#f4f9f1",
+                        border: if act && !min { "#9cc677" } else { "#5e8f64" },
+                    });
+                }
+                UiHit::DockGridToggle => out.push(ShellUiElement {
+                    kind: "dock_toggle",
+                    role: "button",
+                    name: "Show Applications".to_string(),
+                    rect: h.rect,
+                    selected: self.grid_visible,
+                    focused: false,
+                    in_viewport: true,
+                    value: None,
+                    app_id: None,
+                    window_id: None,
+                    activated: None,
+                    minimized: None,
+                    categories: None,
+                    bg: if self.grid_visible { "#4e9a07" } else { "#06281e" },
+                    fg: "#f4f9f1",
+                    border: "#9cc677",
+                }),
+                _ => {}
+            }
+        }
+
+        out
+    }
+
+    pub fn grid_snapshot(&self) -> (bool, &str, bool, &'static str, f32, f32, usize) {
+        let cat = CATEGORIES.get(self.selected_category).map(|c| c.0).unwrap_or("All");
+        (
+            self.grid_visible,
+            &self.search_text,
+            self.search_focused && self.grid_visible,
+            cat,
+            self.scroll_y,
+            self.max_scroll_y,
+            self.grid_tiles.len(),
+        )
     }
 
     pub fn dock_entry_args(&self, idx: usize) -> Option<Vec<String>> {
@@ -773,8 +967,14 @@ impl ShellUi {
                 } else {
                     matched.map(|a| a.icon.clone()).unwrap_or_default()
                 };
+                let app_id = if !p.id.is_empty() {
+                    p.id.clone()
+                } else {
+                    matched.map(|a| a.id.clone()).unwrap_or_default()
+                };
                 self.dock_entries.push(DockEntry::Pinned {
                     idx: pin_idx,
+                    app_id,
                     name,
                     icon,
                     args,
@@ -786,6 +986,7 @@ impl ShellUi {
                 if let Some(app) = by_id.get(fav_id.as_str()) {
                     self.dock_entries.push(DockEntry::Pinned {
                         idx: pin_idx,
+                        app_id: app.id.clone(),
                         name: app.name.clone(),
                         icon: app.icon.clone(),
                         args: app.args.clone(),
@@ -842,17 +1043,14 @@ impl ShellUi {
             pill_w as f32,
             pill_h as f32,
             28.0,
-            [13, 21, 40, (0.66 * 255.0) as u8],
+            [6, 36, 28, (0.70 * 255.0) as u8],
         );
         stroke_round_rect(
             &mut pixmap,
-            pill_x + 0.5,
-            pill_y + 0.5,
-            pill_w as f32 - 1.0,
-            pill_h as f32 - 1.0,
+            [pill_x + 0.5, pill_y + 0.5, pill_w as f32 - 1.0, pill_h as f32 - 1.0],
             28.0,
             1.0,
-            [147, 197, 253, (0.24 * 255.0) as u8],
+            [156, 198, 119, (0.34 * 255.0) as u8],
             false,
         );
 
@@ -864,7 +1062,7 @@ impl ShellUi {
             if i == entries_len - 1 && has_left {
                 let sx = cx + 3.0;
                 let mut paint = Paint::default();
-                paint.set_color_rgba8(147, 197, 253, 64);
+                paint.set_color_rgba8(156, 198, 119, 76);
                 if let Some(rect) = Rect::from_xywh(sx, pill_y + 14.0, 1.0, pill_h as f32 - 28.0) {
                     pixmap.fill_rect(rect, &paint, SkiaTransform::identity(), None);
                 }
@@ -882,7 +1080,7 @@ impl ShellUi {
                 DockEntry::Pinned { idx, name, icon, .. } => {
                     let hit = UiHit::DockPinned(*idx);
                     if self.hovered.as_ref() == Some(&hit) {
-                        fill_round_rect(&mut pixmap, bx, by, btn_w as f32, btn_h as f32, 16.0, [96, 165, 250, 56]);
+                        fill_round_rect(&mut pixmap, bx, by, btn_w as f32, btn_h as f32, 16.0, [78, 154, 7, 64]);
                     }
                     let pix = icons.get_icon(icon, name, 44);
                     blit_pixmap(&mut pixmap, &pix, (bx + 6.0) as i32, (by + 6.0) as i32, 1.0);
@@ -896,15 +1094,15 @@ impl ShellUi {
                     let hit = UiHit::DockWindow(info.id);
                     let is_hover = self.hovered.as_ref() == Some(&hit);
                     if info.activated && !info.minimized {
-                        fill_round_rect(&mut pixmap, bx, by, btn_w as f32, btn_h as f32, 16.0, [29, 78, 216, 132]);
-                        stroke_round_rect(&mut pixmap, bx + 0.5, by + 0.5, btn_w as f32 - 1.0, btn_h as f32 - 1.0, 16.0, 1.0, [56, 189, 248, 245], false);
+                        fill_round_rect(&mut pixmap, bx, by, btn_w as f32, btn_h as f32, 16.0, [14, 87, 68, 156]);
+                        stroke_round_rect(&mut pixmap, [bx + 0.5, by + 0.5, btn_w as f32 - 1.0, btn_h as f32 - 1.0], 16.0, 1.0, [156, 198, 119, 245], false);
                     } else if info.minimized {
-                        fill_round_rect(&mut pixmap, bx, by, btn_w as f32, btn_h as f32, 16.0, [10, 16, 32, 122]);
-                        stroke_round_rect(&mut pixmap, bx + 0.5, by + 0.5, btn_w as f32 - 1.0, btn_h as f32 - 1.0, 16.0, 1.0, [148, 163, 184, 108], true);
+                        fill_round_rect(&mut pixmap, bx, by, btn_w as f32, btn_h as f32, 16.0, [5, 27, 20, 128]);
+                        stroke_round_rect(&mut pixmap, [bx + 0.5, by + 0.5, btn_w as f32 - 1.0, btn_h as f32 - 1.0], 16.0, 1.0, [148, 176, 156, 112], true);
                     } else {
-                        let bg = if is_hover { [96, 165, 250, 72] } else { [15, 23, 42, 108] };
+                        let bg = if is_hover { [78, 154, 7, 72] } else { [6, 38, 28, 118] };
                         fill_round_rect(&mut pixmap, bx, by, btn_w as f32, btn_h as f32, 16.0, bg);
-                        stroke_round_rect(&mut pixmap, bx + 0.5, by + 0.5, btn_w as f32 - 1.0, btn_h as f32 - 1.0, 16.0, 1.0, [147, 197, 253, 42], false);
+                        stroke_round_rect(&mut pixmap, [bx + 0.5, by + 0.5, btn_w as f32 - 1.0, btn_h as f32 - 1.0], 16.0, 1.0, [156, 198, 119, 54], false);
                     }
                     let label = if !info.title.is_empty() { &info.title } else { &info.app_id };
                     let pix = icons.get_icon(icon, label, 42);
@@ -913,11 +1111,11 @@ impl ShellUi {
 
                     // Indicator pill below window icon
                     let (pw, pill_rgba) = if info.activated && !info.minimized {
-                        (16.0, [56, 189, 248, 255])
+                        (16.0, [156, 198, 119, 255])
                     } else if info.minimized {
-                        (6.0, [148, 163, 184, 217])
+                        (6.0, [148, 176, 156, 217])
                     } else {
-                        (10.0, [147, 197, 253, 242])
+                        (10.0, [244, 215, 114, 235])
                     };
                     let ix = bx + (btn_w as f32 - pw) * 0.5;
                     fill_round_rect(&mut pixmap, ix, by + 50.0, pw, 3.0, 1.5, pill_rgba);
@@ -932,9 +1130,9 @@ impl ShellUi {
                 DockEntry::GridToggle => {
                     let hit = UiHit::DockGridToggle;
                     let bg = if self.hovered.as_ref() == Some(&hit) {
-                        [96, 165, 250, 56]
+                        [78, 154, 7, 72]
                     } else if self.grid_visible {
-                        [56, 189, 248, 42]
+                        [78, 154, 7, 56]
                     } else {
                         [0, 0, 0, 0]
                     };
@@ -958,9 +1156,9 @@ impl ShellUi {
             let tw = self.fonts.measure_width(text, 12.0, false).min(280.0) + 20.0;
             let local_cx = (target_cx - self.dock_origin.x) as f32;
             let tx = (local_cx - tw * 0.5).clamp(4.0, total_w as f32 - tw - 4.0);
-            fill_round_rect(&mut pixmap, tx, 2.0, tw, 26.0, 10.0, [15, 23, 42, 230]);
-            stroke_round_rect(&mut pixmap, tx + 0.5, 2.5, tw - 1.0, 25.0, 10.0, 1.0, [147, 197, 253, 80], false);
-            self.fonts.draw_text(&mut pixmap, text, tx + 10.0, 19.0, 12.0, [240, 246, 255, 255], false, Some(tw - 20.0));
+            fill_round_rect(&mut pixmap, tx, 2.0, tw, 26.0, 10.0, [6, 36, 28, 236]);
+            stroke_round_rect(&mut pixmap, [tx + 0.5, 2.5, tw - 1.0, 25.0], 10.0, 1.0, [156, 198, 119, 110], false);
+            self.fonts.draw_text(&mut pixmap, text, tx + 10.0, 19.0, 12.0, [244, 249, 241, 255], false, Some(tw - 20.0));
         }
 
         self.dock_pending = Some((pixmap.width() as i32, pixmap.height() as i32, pixmap.take()));
@@ -970,6 +1168,7 @@ impl ShellUi {
         let grid_h = self.grid_height.max(160);
         let mut pixmap = Pixmap::new(screen_w as u32, grid_h as u32).unwrap();
         self.grid_hits.clear();
+        self.grid_tiles.clear();
 
         // 1. Search Bar
         let sb_w = 460.0f32.min((screen_w - 48) as f32);
@@ -978,21 +1177,21 @@ impl ShellUi {
         let sb_y = 16.0f32;
 
         let sb_bg = if self.search_focused {
-            [15, 23, 42, (0.78 * 255.0) as u8]
+            [6, 36, 28, (0.80 * 255.0) as u8]
         } else {
-            [15, 23, 42, (0.62 * 255.0) as u8]
+            [6, 36, 28, (0.64 * 255.0) as u8]
         };
         let sb_border = if self.search_focused {
-            [96, 165, 250, 255]
+            [156, 198, 119, 255]
         } else {
-            [147, 197, 253, 66]
+            [156, 198, 119, 86]
         };
         fill_round_rect(&mut pixmap, sb_x, sb_y, sb_w, sb_h, 21.0, sb_bg);
-        stroke_round_rect(&mut pixmap, sb_x + 0.5, sb_y + 0.5, sb_w - 1.0, sb_h - 1.0, 21.0, 1.0, sb_border, false);
+        stroke_round_rect(&mut pixmap, [sb_x + 0.5, sb_y + 0.5, sb_w - 1.0, sb_h - 1.0], 21.0, 1.0, sb_border, false);
 
         // Search magnifier glyph
         let mut paint = Paint::default();
-        paint.set_color_rgba8(148, 163, 184, 220);
+        paint.set_color_rgba8(198, 224, 206, 220);
         paint.anti_alias = true;
         if let Some(circle) = PathBuilder::from_circle(sb_x + 22.0, sb_y + 20.0, 5.5) {
             let stroke = Stroke { width: 1.8, ..Stroke::default() };
@@ -1015,7 +1214,7 @@ impl ShellUi {
                 text_x,
                 sb_y + 26.5,
                 15.0,
-                [148, 163, 184, 210],
+                [188, 216, 196, 210],
                 false,
                 Some(text_limit),
             );
@@ -1026,13 +1225,13 @@ impl ShellUi {
                 text_x,
                 sb_y + 26.5,
                 15.0,
-                [240, 246, 255, 255],
+                [244, 249, 241, 255],
                 false,
                 Some(text_limit),
             );
             if self.search_focused {
                 let mut caret = Paint::default();
-                caret.set_color_rgba8(96, 165, 250, 255);
+                caret.set_color_rgba8(244, 215, 114, 255);
                 if let Some(r) = Rect::from_xywh(text_x + tw + 2.0, sb_y + 11.0, 1.5, 20.0) {
                     pixmap.fill_rect(r, &caret, SkiaTransform::identity(), None);
                 }
@@ -1040,7 +1239,7 @@ impl ShellUi {
         }
         if self.search_text.is_empty() && self.search_focused {
             let mut caret = Paint::default();
-            caret.set_color_rgba8(96, 165, 250, 230);
+            caret.set_color_rgba8(244, 215, 114, 230);
             if let Some(r) = Rect::from_xywh(text_x, sb_y + 11.0, 1.5, 20.0) {
                 pixmap.fill_rect(r, &caret, SkiaTransform::identity(), None);
             }
@@ -1075,14 +1274,14 @@ impl ShellUi {
             let active = idx == self.selected_category;
             let hovered = self.hovered.as_ref() == Some(&hit);
             let (bg, border, fg) = if active {
-                ([56, 189, 248, 255], [125, 211, 252, 255], [6, 18, 36, 255])
+                ([156, 198, 119, 255], [244, 215, 114, 255], [6, 36, 26, 255])
             } else if hovered {
-                ([30, 58, 138, 158], [147, 197, 253, 80], [255, 255, 255, 255])
+                ([14, 87, 68, 178], [156, 198, 119, 130], [255, 255, 255, 255])
             } else {
-                ([15, 23, 42, 143], [147, 197, 253, 51], [203, 213, 225, 255])
+                ([6, 36, 28, 148], [156, 198, 119, 64], [214, 234, 220, 255])
             };
             fill_round_rect(&mut pixmap, cat_x, cat_y, *pw, pill_h, 13.0, bg);
-            stroke_round_rect(&mut pixmap, cat_x + 0.5, cat_y + 0.5, *pw - 1.0, pill_h - 1.0, 13.0, 1.0, border, false);
+            stroke_round_rect(&mut pixmap, [cat_x + 0.5, cat_y + 0.5, *pw - 1.0, pill_h - 1.0], 13.0, 1.0, border, false);
             self.fonts.draw_text(
                 &mut pixmap,
                 label,
@@ -1137,7 +1336,7 @@ impl ShellUi {
                 (screen_w as f32 - mw) * 0.5,
                 area_top as f32 + 80.0,
                 15.0,
-                [148, 163, 184, 220],
+                [198, 224, 206, 220],
                 false,
                 None,
             );
@@ -1147,13 +1346,26 @@ impl ShellUi {
                 let col = (idx_in_matches as i32) % cols;
                 let tx = start_x + col * (tile_w + col_gap);
                 let ty = (area_top as f32 + 12.0 + (row * (tile_h + row_gap)) as f32 - self.scroll_y).round() as i32;
-                if ty + tile_h < area_top || ty > grid_h {
+                let app_idx = ((*app as *const DesktopApp as usize) - ptr_base) / std::mem::size_of::<DesktopApp>();
+                let clipped_top = ty.max(area_top);
+                let clipped_bottom = (ty + tile_h).min(grid_h);
+                let in_viewport = ty + tile_h >= area_top && ty <= grid_h && clipped_bottom > clipped_top;
+                let tile_rect = if in_viewport {
+                    Rectangle::new((tx, clipped_top).into(), (tile_w, clipped_bottom - clipped_top).into())
+                } else {
+                    Rectangle::new((tx, ty).into(), (tile_w, tile_h).into())
+                };
+                self.grid_tiles.push(GridTileMeta {
+                    app_idx,
+                    rect: tile_rect,
+                    in_viewport,
+                });
+                if !in_viewport {
                     continue;
                 }
-                let app_idx = ((*app as *const DesktopApp as usize) - ptr_base) / std::mem::size_of::<DesktopApp>();
                 let hit = UiHit::AppTile(app_idx);
                 let hovered = self.hovered.as_ref() == Some(&hit);
-                let bg = if hovered { [30, 58, 138, 148] } else { [15, 23, 42, 138] };
+                let bg = if hovered { [14, 87, 68, 178] } else { [6, 38, 28, 146] };
 
                 fill_round_rect(&mut pixmap, tx as f32, ty as f32, tile_w as f32, tile_h as f32, 14.0, bg);
                 let icon_pix = icons.get_icon(&app.icon, &app.name, 48);
@@ -1167,20 +1379,16 @@ impl ShellUi {
                     lx,
                     ty as f32 + 86.0,
                     12.0,
-                    [238, 246, 255, 255],
+                    [244, 249, 241, 255],
                     false,
                     Some((tile_w - 14) as f32),
                 );
 
-                let clipped_top = ty.max(area_top);
-                let clipped_bottom = (ty + tile_h).min(grid_h);
-                if clipped_bottom > clipped_top {
-                    self.grid_hits.push(HitRect {
-                        rect: Rectangle::new((tx, clipped_top).into(), (tile_w, clipped_bottom - clipped_top).into()),
-                        hit,
-                        tooltip: None,
-                    });
-                }
+                self.grid_hits.push(HitRect {
+                    rect: tile_rect,
+                    hit,
+                    tooltip: None,
+                });
             }
 
             // Clear top overflow strip if tiles scrolled partly above area_top
@@ -1204,7 +1412,7 @@ impl ShellUi {
             let thumb_h = (track_h * ratio).max(28.0);
             let frac = (self.scroll_y / self.max_scroll_y).clamp(0.0, 1.0);
             let thumb_y = area_top as f32 + 6.0 + frac * (track_h - thumb_h);
-            fill_round_rect(&mut pixmap, (screen_w - 12) as f32, thumb_y, 6.0, thumb_h, 3.0, [147, 197, 253, 95]);
+            fill_round_rect(&mut pixmap, (screen_w - 12) as f32, thumb_y, 6.0, thumb_h, 3.0, [156, 198, 119, 110]);
         }
 
         self.grid_pending = Some((pixmap.width() as i32, pixmap.height() as i32, pixmap.take()));
@@ -1252,9 +1460,9 @@ impl SsdRenderer {
 
         if needs_redraw {
             let mut pixmap = Pixmap::new(w as u32, h as u32).unwrap();
-            let title_bg = if activated { [30, 30, 46, 255] } else { [24, 24, 37, 255] };
-            let border_col = if activated { [137, 180, 250, 255] } else { [49, 50, 68, 255] };
-            let text_col = if activated { [205, 214, 244, 255] } else { [166, 173, 200, 255] };
+            let title_bg = if activated { [12, 34, 26, 255] } else { [16, 28, 23, 255] };
+            let border_col = if activated { [156, 198, 119, 255] } else { [42, 68, 54, 255] };
+            let text_col = if activated { [240, 248, 242, 255] } else { [168, 196, 178, 255] };
 
             // Outer frame rounded top, bottom square + 1px border
             fill_round_rect(&mut pixmap, 0.0, 0.0, w as f32, h as f32, 8.0, border_col);
@@ -1354,6 +1562,47 @@ impl SsdRenderer {
             Some(TitlebarHit::Drag)
         }
     }
+
+    pub fn controls(
+        win_loc: Point<i32, Logical>,
+        client_size: Size<i32, Logical>,
+    ) -> [(&'static str, &'static str, &'static str, Rectangle<i32, Logical>); 4] {
+        let left = win_loc.x - SSD_BORDER;
+        let top = win_loc.y - SSD_TITLEBAR_HEIGHT;
+        let total_w = (client_size.w + SSD_BORDER * 2).max(120);
+        let btn_sz = 20;
+        let btn_y = top + (SSD_TITLEBAR_HEIGHT - btn_sz) / 2;
+        let close_x = left + total_w - 28;
+        let max_x = close_x - 26;
+        let min_x = max_x - 26;
+        let drag_w = (min_x - left - 6).max(20);
+        [
+            (
+                "titlebar",
+                "Titlebar",
+                "titlebar",
+                Rectangle::new((left, top).into(), (drag_w, SSD_TITLEBAR_HEIGHT).into()),
+            ),
+            (
+                "minimize",
+                "Minimize",
+                "button",
+                Rectangle::new((min_x, btn_y).into(), (btn_sz, btn_sz).into()),
+            ),
+            (
+                "maximize",
+                "Maximize",
+                "button",
+                Rectangle::new((max_x, btn_y).into(), (btn_sz, btn_sz).into()),
+            ),
+            (
+                "close",
+                "Close",
+                "button",
+                Rectangle::new((close_x, btn_y).into(), (btn_sz, btn_sz).into()),
+            ),
+        ]
+    }
 }
 
 fn draw_win_btn(
@@ -1367,18 +1616,18 @@ fn draw_win_btn(
 ) {
     let is_hover = hovered == Some(kind);
     let bg = match (kind, is_hover) {
-        (TitlebarHit::Close, true) => [243, 139, 168, 220],
-        (_, true) => [69, 71, 90, 220],
-        _ => [49, 50, 68, 120],
+        (TitlebarHit::Close, true) => [224, 92, 92, 230],
+        (_, true) => [78, 154, 7, 170],
+        _ => [32, 68, 52, 140],
     };
     fill_round_rect(pixmap, x, y, sz, sz, 6.0, bg);
 
     let fg = if kind == TitlebarHit::Close && is_hover {
-        [17, 17, 27, 255]
+        [255, 255, 255, 255]
     } else if activated {
-        [205, 214, 244, 255]
+        [240, 248, 242, 255]
     } else {
-        [108, 112, 134, 255]
+        [142, 174, 154, 255]
     };
 
     let mut paint = Paint::default();
@@ -1416,8 +1665,7 @@ pub struct PointerAndHudRenderer {
     pub cursor_buffer: Option<MemoryRenderBuffer>,
     pub hotspot: Point<i32, Logical>,
     pub cursor_size: Size<i32, Logical>,
-    hud_path: Option<PathBuf>,
-    hud_pos: u64,
+    hud_enabled: bool,
     hud_text: String,
     hud_updated: Option<Instant>,
     pub hud_buffer: MemoryRenderBuffer,
@@ -1425,10 +1673,34 @@ pub struct PointerAndHudRenderer {
     hud_dirty: bool,
 }
 
-struct HudEvent {
-    kind: String,
-    text: String,
-    keys: Vec<String>,
+fn hud_key_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" | "ctrl_l" | "ctrl_r" => "Ctrl".to_string(),
+        "alt" | "alt_l" | "alt_r" => "Alt".to_string(),
+        "shift" | "shift_l" | "shift_r" => "Shift".to_string(),
+        "super" | "super_l" | "super_r" | "meta" | "logo" | "win" => "Super".to_string(),
+        "return" | "enter" | "kp_enter" => "Enter".to_string(),
+        "escape" | "esc" => "Esc".to_string(),
+        "backspace" => "Backspace".to_string(),
+        "delete" | "del" => "Del".to_string(),
+        "tab" => "Tab".to_string(),
+        "space" => "Space".to_string(),
+        "up" => "Up".to_string(),
+        "down" => "Down".to_string(),
+        "left" => "Left".to_string(),
+        "right" => "Right".to_string(),
+        "home" => "Home".to_string(),
+        "end" => "End".to_string(),
+        "page_up" | "pageup" | "prior" => "PgUp".to_string(),
+        "page_down" | "pagedown" | "next" => "PgDn".to_string(),
+        "capslock" => "Caps".to_string(),
+        "insert" => "Ins".to_string(),
+        s if s.len() == 1 => s.to_uppercase(),
+        s if (s.starts_with('f') || s.starts_with('F')) && s[1..].chars().all(|c| c.is_ascii_digit()) => {
+            s.to_uppercase()
+        }
+        other => other.to_string(),
+    }
 }
 
 impl PointerAndHudRenderer {
@@ -1458,23 +1730,14 @@ impl PointerAndHudRenderer {
             (Some(buf), Point::from((2, 2)), Size::from((24, 24)))
         };
 
-        let hud_off = std::env::var("AMICE_KEY_HUD")
+        let hud_enabled = !std::env::var("AMICE_KEY_HUD")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        let hud_path = if hud_off {
-            None
-        } else if let Ok(p) = std::env::var("AMICE_HUD_FILE") {
-            Some(PathBuf::from(p))
-        } else {
-            let rt = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-            Some(PathBuf::from(rt).join("amice").join("hud.jsonl"))
-        };
 
         Self {
             cursor_buffer,
             hotspot,
             cursor_size,
-            hud_path,
-            hud_pos: 0,
+            hud_enabled,
             hud_text: String::new(),
             hud_updated: None,
             hud_buffer: MemoryRenderBuffer::new(Fourcc::Abgr8888, (1, 1), 1, Transform::Normal, None),
@@ -1483,45 +1746,38 @@ impl PointerAndHudRenderer {
         }
     }
 
-    pub fn poll_hud(&mut self, fonts: &FontSet) -> Option<f32> {
-        if let Some(path) = &self.hud_path {
-            if let Ok(md) = fs::metadata(path) {
-                let len = md.len();
-                if len < self.hud_pos {
-                    self.hud_pos = 0;
-                    self.hud_text.clear();
-                }
-                if len > self.hud_pos {
-                    if let Ok(mut f) = fs::File::open(path) {
-                        if f.seek(SeekFrom::Start(self.hud_pos)).is_ok() {
-                            let mut reader = BufReader::new(f);
-                            let mut line = String::new();
-                            while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                                if let Some(val) = json::parse(line.trim()) {
-                                    let ev = HudEvent {
-                                        kind: val.get_str("kind"),
-                                        text: val.get_str("text"),
-                                        keys: val.get_str_vec("keys"),
-                                    };
-                                    if ev.kind == "text" && !ev.text.is_empty() {
-                                        self.hud_text = ev.text.replace(['\n', '\t'], " ");
-                                        self.hud_updated = Some(Instant::now());
-                                        self.hud_dirty = true;
-                                    } else if !ev.keys.is_empty() {
-                                        let keys: Vec<&str> = ev.keys.iter().map(|k| key_name(k)).collect();
-                                        self.hud_text = keys.join(" + ");
-                                        self.hud_updated = Some(Instant::now());
-                                        self.hud_dirty = true;
-                                    }
-                                }
-                                line.clear();
-                            }
-                            self.hud_pos = len;
-                        }
-                    }
-                }
-            }
+    pub fn show_text(&mut self, text: &str) {
+        if !self.hud_enabled {
+            return;
         }
+        let cleaned = text.replace(['\n', '\t'], " ");
+        if cleaned.is_empty() {
+            return;
+        }
+        self.hud_text = cleaned;
+        self.hud_updated = Some(Instant::now());
+        self.hud_dirty = true;
+    }
+
+    pub fn show_combo(&mut self, combo: &str) {
+        if !self.hud_enabled {
+            return;
+        }
+        let labels: Vec<String> = combo
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(hud_key_label)
+            .collect();
+        if labels.is_empty() {
+            return;
+        }
+        self.hud_text = labels.join(" + ");
+        self.hud_updated = Some(Instant::now());
+        self.hud_dirty = true;
+    }
+
+    pub fn poll_hud(&mut self, fonts: &FontSet) -> Option<f32> {
         let updated = self.hud_updated?;
         let elapsed = updated.elapsed().as_secs_f32();
         if elapsed > 2.2 {
@@ -1534,8 +1790,8 @@ impl PointerAndHudRenderer {
             let bw = (tw + 22.0).round() as i32;
             let bh = 28i32;
             let mut pix = Pixmap::new(bw as u32, bh as u32).unwrap();
-            fill_round_rect(&mut pix, 0.0, 0.0, bw as f32, bh as f32, 10.0, [124, 92, 250, 240]);
-            stroke_round_rect(&mut pix, 0.5, 0.5, bw as f32 - 1.0, bh as f32 - 1.0, 10.0, 1.0, [196, 181, 253, 255], false);
+            fill_round_rect(&mut pix, 0.0, 0.0, bw as f32, bh as f32, 10.0, [78, 154, 7, 240]);
+            stroke_round_rect(&mut pix, [0.5, 0.5, bw as f32 - 1.0, bh as f32 - 1.0], 10.0, 1.0, [156, 198, 119, 255], false);
             fonts.draw_text(&mut pix, &self.hud_text, 11.0, 19.0, 12.5, [255, 255, 255, 255], true, Some(260.0));
             pixmap_into_memory_buffer(&mut self.hud_buffer, &pix);
             self.hud_size = Size::from((bw, bh));
@@ -1559,7 +1815,7 @@ fn draw_fallback_cursor() -> Pixmap {
     pb.close();
     if let Some(path) = pb.finish() {
         let mut fill = Paint::default();
-        fill.set_color_rgba8(124, 92, 250, 255);
+        fill.set_color_rgba8(78, 154, 7, 255);
         fill.anti_alias = true;
         pix.fill_path(&path, &fill, FillRule::Winding, SkiaTransform::identity(), None);
         let mut stroke = Paint::default();
@@ -1590,4 +1846,20 @@ pub fn corner_cut_rects(size: Size<i32, smithay::utils::Physical>, radius: i32) 
         rects.push(Rectangle::new((size.w - cut, size.h - 1 - y).into(), (cut, 1).into()));
     }
     rects
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hud_key_label;
+
+    #[test]
+    fn hud_labels_modifiers_and_keys() {
+        assert_eq!(hud_key_label("ctrl"), "Ctrl");
+        assert_eq!(hud_key_label("Control"), "Ctrl");
+        assert_eq!(hud_key_label("win"), "Super");
+        assert_eq!(hud_key_label("Return"), "Enter");
+        assert_eq!(hud_key_label("l"), "L");
+        assert_eq!(hud_key_label("f5"), "F5");
+        assert_eq!(hud_key_label("F12"), "F12");
+    }
 }

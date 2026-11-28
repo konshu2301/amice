@@ -51,34 +51,21 @@ pub fn logs_dir() -> PathBuf {
     storage_dir().join("logs")
 }
 
-pub fn labwc_cfg_dir() -> PathBuf {
-    storage_dir().join("labwc")
-}
-
 pub fn cursors_dir() -> PathBuf {
     storage_dir().join("cursors")
 }
 
-/// Last known position of the virtual pointer ("x y"), shared between amice processes.
-pub fn pointer_pos_file() -> PathBuf {
-    storage_dir().join("pointer.pos")
-}
-
-/// Keystroke events (JSON lines) for the compositor HUD card. Lives on tmpfs,
-/// private to the user, so typed text is never written into the project tree.
-/// `AMICE_HUD_FILE` overrides the location (`amice-desk` honours it too).
-pub fn hud_file() -> PathBuf {
-    if let Ok(p) = std::env::var("AMICE_HUD_FILE") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
+/// Resolve the bundled or PATH `amice-desk` compositor binary.
+pub fn desk_binary_path() -> Option<PathBuf> {
+    let local = project_root().join("bin").join("amice-desk");
+    if local.is_file() {
+        return Some(local);
     }
-    runtime_dir().join("amice").join("hud.jsonl")
+    find_in_path("amice-desk")
 }
 
-/// Return any prebuilt Xcursor theme directory for fallback compositors, or None
-/// when disabled (`AMICE_CURSOR=off`). `amice-desk` renders `assets/amice_pointer.svg`
-/// directly in GPU memory without external Xcursor files.
+/// Return the Xcursor theme directory exported to launched apps (`XCURSOR_THEME=amice`),
+/// or None when disabled (`AMICE_CURSOR=off`).
 pub fn ensure_cursor_theme() -> Option<PathBuf> {
     let disabled = std::env::var("AMICE_CURSOR")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "default"))

@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -42,6 +41,7 @@ pub struct DesktopApp {
     pub wm_class: String,
     pub categories: Vec<String>,
     pub keywords: Vec<String>,
+    pub terminal: bool,
     pub desktop_file: PathBuf,
 }
 
@@ -299,6 +299,9 @@ pub fn parse_desktop_file(file_path: &Path, desktops: &HashSet<String>) -> Optio
             .get("Keywords")
             .map(|c| c.split(';').filter(|s| !s.is_empty()).map(ToString::to_string).collect())
             .unwrap_or_default(),
+        terminal: data
+            .get("Terminal")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
         desktop_file: file_path.to_path_buf(),
     })
 }
@@ -330,7 +333,7 @@ pub fn load_installed_applications() -> Vec<DesktopApp> {
             }
         }
     }
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.sort_by_key(|a| a.name.to_lowercase());
     apps
 }
 
@@ -531,9 +534,11 @@ fn resolve_wallpaper_with_host(host_wall: Option<&Path>) -> Option<PathBuf> {
             return Some(hw.to_path_buf());
         }
     }
-    let bundled = assets_dir().join("wallpaper_tahoe_blue.png");
-    if bundled.is_file() {
-        return Some(bundled);
+    for name in ["wallpaper.jpg", "wallpaper.jpeg", "wallpaper.png", "wallpaper_tahoe_blue.png"] {
+        let bundled = assets_dir().join(name);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
     }
     None
 }
@@ -899,15 +904,15 @@ pub fn decode_raster_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
             png::ColorType::Rgba => data.get(..px_count * 4)?.to_vec(),
             png::ColorType::Rgb => {
                 let mut out = Vec::with_capacity(px_count * 4);
-                for ch in data.chunks_exact(3) {
-                    out.extend_from_slice(&[ch[0], ch[1], ch[2], 255]);
+                for &[r, g, b] in data.as_chunks::<3>().0 {
+                    out.extend_from_slice(&[r, g, b, 255]);
                 }
                 out
             }
             png::ColorType::GrayscaleAlpha => {
                 let mut out = Vec::with_capacity(px_count * 4);
-                for ch in data.chunks_exact(2) {
-                    out.extend_from_slice(&[ch[0], ch[0], ch[0], ch[1]]);
+                for &[g, a] in data.as_chunks::<2>().0 {
+                    out.extend_from_slice(&[g, g, g, a]);
                 }
                 out
             }
@@ -1016,6 +1021,12 @@ pub fn resize_rgba_triangle(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, cove
     out
 }
 
+fn parse_svg_tree(path: &Path) -> Option<resvg::usvg::Tree> {
+    let bytes = fs::read(path).ok()?;
+    let opt = resvg::usvg::Options::default();
+    resvg::usvg::Tree::from_data(&bytes, &opt).ok()
+}
+
 pub fn decode_pixmap_at_size(path: &Path, size: u32) -> Option<Pixmap> {
     let ext = path
         .extension()
@@ -1023,10 +1034,7 @@ pub fn decode_pixmap_at_size(path: &Path, size: u32) -> Option<Pixmap> {
         .map(str::to_lowercase)
         .unwrap_or_default();
     if ext == "svg" || ext == "svgz" {
-        let mut bytes = Vec::new();
-        fs::File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
-        let opt = resvg::usvg::Options::default();
-        let tree = resvg::usvg::Tree::from_data(&bytes, &opt).ok()?;
+        let tree = parse_svg_tree(path)?;
         let mut pixmap = Pixmap::new(size, size)?;
         let ts = tree.size();
         let scale = (size as f32 / ts.width()).min(size as f32 / ts.height());
@@ -1041,21 +1049,118 @@ pub fn decode_pixmap_at_size(path: &Path, size: u32) -> Option<Pixmap> {
     let rgba = resize_rgba_triangle(&src_rgba, sw, sh, size, size, false);
     let mut pixmap = Pixmap::new(size, size)?;
     let dst = pixmap.data_mut();
-    for (dst_px, px) in dst.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
-        let a = px[3] as u16;
-        dst_px[0] = ((px[0] as u16 * a) / 255) as u8;
-        dst_px[1] = ((px[1] as u16 * a) / 255) as u8;
-        dst_px[2] = ((px[2] as u16 * a) / 255) as u8;
-        dst_px[3] = px[3];
+    for (dst_px, &[r, g, b, a_u8]) in dst.as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_chunks::<4>().0) {
+        let a = a_u8 as u16;
+        dst_px[0] = ((r as u16 * a) / 255) as u8;
+        dst_px[1] = ((g as u16 * a) / 255) as u8;
+        dst_px[2] = ((b as u16 * a) / 255) as u8;
+        dst_px[3] = a_u8;
     }
     Some(pixmap)
 }
 
+pub fn liquid_glass_frame_path() -> Option<PathBuf> {
+    for name in ["liquid_glass_frame.svg", "Group 87.svg"] {
+        let cand = assets_dir().join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Render an SVG asset scaled cleanly to `(w, h)` in premultiplied RGBA pixels.
+pub fn render_svg_at_size(path: &Path, w: u32, h: u32) -> Option<Pixmap> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let tree = parse_svg_tree(path)?;
+    let ts = tree.size();
+    let sx = w as f32 / ts.width().max(1.0);
+    let sy = h as f32 / ts.height().max(1.0);
+    let mut pixmap = Pixmap::new(w, h)?;
+    resvg::render(&tree, Transform::from_scale(sx, sy), &mut pixmap.as_mut());
+    Some(pixmap)
+}
+
+/// Encode a rendered premultiplied-RGBA `Pixmap` into a single-image Xcursor (`left_ptr`) binary.
+fn encode_xcursor_argb(pixmap: &Pixmap, hx: i32, hy: i32) -> Option<Vec<u8>> {
+    let w = pixmap.width();
+    let h = pixmap.height();
+    let data = pixmap.data();
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
+    for y in 0..h {
+        for x in 0..w {
+            if data[((y * w + x) * 4 + 3) as usize] > 0 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + 1);
+                max_y = max_y.max(y + 1);
+            }
+        }
+    }
+    if max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    let cw = max_x - min_x;
+    let ch = max_y - min_y;
+    let xhot = (hx - min_x as i32).clamp(0, cw as i32 - 1) as u32;
+    let yhot = (hy - min_y as i32).clamp(0, ch as i32 - 1) as u32;
+
+    let mut out = Vec::with_capacity(64 + (cw * ch * 4) as usize);
+    out.extend_from_slice(b"Xcur");
+    for v in [
+        16u32,      // header size
+        0x0001_0000,// version 1.0
+        1u32,       // toc count
+        0xfffd_0002,// chunk type: image
+        24u32,      // nominal size
+        28u32,      // chunk offset (16 + 12)
+        36u32,      // image header size
+        0xfffd_0002,// chunk type
+        24u32,      // nominal size
+        1u32,       // image chunk version
+        cw,
+        ch,
+        xhot,
+        yhot,
+        0u32,       // delay
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let off = ((y * w + x) * 4) as usize;
+            // Xcursor expects little-endian ARGB32 = [B, G, R, A] premultiplied bytes.
+            out.extend_from_slice(&[data[off + 2], data[off + 1], data[off], data[off + 3]]);
+        }
+    }
+    Some(out)
+}
+
+fn sync_xcursor_from_pixmap(pixmap: &Pixmap, hx: i32, hy: i32, svg_path: &Path) {
+    let cursors_sub = storage_dir().join("cursors").join("amice").join("cursors");
+    let left_ptr = cursors_sub.join("left_ptr");
+    let svg_mtime = fs::metadata(svg_path).and_then(|m| m.modified()).ok();
+    let cur_mtime = fs::metadata(&left_ptr).and_then(|m| m.modified()).ok();
+    if let (Some(sm), Some(cm)) = (svg_mtime, cur_mtime) {
+        if cm >= sm {
+            return;
+        }
+    }
+    let Some(bytes) = encode_xcursor_argb(pixmap, hx, hy) else {
+        return;
+    };
+    let _ = fs::create_dir_all(&cursors_sub);
+    let tmp = cursors_sub.join("left_ptr.tmp");
+    if fs::write(&tmp, bytes).is_ok() {
+        let _ = fs::rename(&tmp, &left_ptr);
+    }
+}
+
 pub fn load_pointer_svg(_size: u32) -> Option<(Pixmap, i32, i32)> {
     let svg_path = assets_dir().join("amice_pointer.svg");
-    let data = fs::read(&svg_path).ok()?;
-    let opt = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(&data, &opt).ok()?;
+    let tree = parse_svg_tree(&svg_path)?;
     let ts = tree.size();
     let w = ts.width().ceil().max(24.0) as u32;
     let h = ts.height().ceil().max(24.0) as u32;
@@ -1079,6 +1184,7 @@ pub fn load_pointer_svg(_size: u32) -> Option<(Pixmap, i32, i32)> {
         }
     }
     let (hx, hy) = best.map(|(_, x, y)| (x as i32, y as i32)).unwrap_or((15, 15));
+    sync_xcursor_from_pixmap(&pixmap, hx, hy, &svg_path);
     Some((pixmap, hx, hy))
 }
 
@@ -1090,7 +1196,7 @@ fn draw_fallback_icon(label: &str, size: u32) -> Pixmap {
     rounded_rect_path(&mut pb, 2.0, 2.0, s - 4.0, s - 4.0, r);
     if let Some(path) = pb.finish() {
         let mut paint = Paint::default();
-        paint.set_color_rgba8(49, 68, 108, 255);
+        paint.set_color_rgba8(14, 87, 68, 255);
         paint.anti_alias = true;
         pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
@@ -1259,6 +1365,89 @@ fn nix_setsid() {
     }
 }
 
+fn push_str_array(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json::push_quoted(out, s);
+    }
+    out.push(']');
+}
+
+fn shell_quote_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=+,@".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\"'\"'"))
+    }
+}
+
+/// Serialize application catalog entries as JSON matching the `DesktopEntry` schema.
+pub fn push_apps_json(
+    out: &mut String,
+    apps: &[&DesktopApp],
+    total_installed: usize,
+    query: &str,
+    category: &str,
+) {
+    use std::fmt::Write;
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"query\":"
+    );
+    json::push_quoted(out, query);
+    out.push_str(",\"category\":");
+    json::push_quoted(out, category);
+    let _ = write!(
+        out,
+        ",\"count\":{},\"total_installed\":{},\"applications\":[",
+        apps.len(),
+        total_installed
+    );
+    for (i, app) in apps.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let exec = app
+            .args
+            .iter()
+            .map(|a| shell_quote_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push_str("{\"id\":");
+        json::push_quoted(out, &app.id);
+        out.push_str(",\"name\":");
+        json::push_quoted(out, &app.name);
+        out.push_str(",\"generic_name\":");
+        json::push_quoted(out, &app.generic_name);
+        out.push_str(",\"comment\":");
+        json::push_quoted(out, &app.comment);
+        out.push_str(",\"exec\":");
+        json::push_quoted(out, &exec);
+        out.push_str(",\"command\":");
+        json::push_quoted(out, &app.command);
+        out.push_str(",\"args\":");
+        push_str_array(out, &app.args);
+        out.push_str(",\"icon\":");
+        json::push_quoted(out, &app.icon);
+        out.push_str(",\"wm_class\":");
+        json::push_quoted(out, &app.wm_class);
+        out.push_str(",\"categories\":");
+        push_str_array(out, &app.categories);
+        out.push_str(",\"keywords\":");
+        push_str_array(out, &app.keywords);
+        let _ = write!(out, ",\"terminal\":{},\"desktop_file\":", app.terminal);
+        json::push_quoted(out, &app.desktop_file.to_string_lossy());
+        out.push('}');
+    }
+    out.push_str("]}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1281,6 +1470,39 @@ mod tests {
         }
         let cover = resize_rgba_triangle(&wide, 8, 4, 4, 4, true);
         assert_eq!(cover.len(), 4 * 4 * 4);
-        assert!(cover.chunks_exact(4).all(|px| px[1] == 255 && px[3] == 255));
+        assert!(cover.as_chunks::<4>().0.iter().all(|px| px[1] == 255 && px[3] == 255));
+    }
+
+    #[test]
+    fn xcursor_encoder_trims_and_swaps_bgra() {
+        let mut pix = Pixmap::new(6, 6).unwrap();
+        let data = pix.data_mut();
+        // Set pixel at (2, 1) to RGBA (10, 20, 30, 255) and (4, 3) to (40, 50, 60, 255)
+        let o1 = (6 + 2) * 4;
+        data[o1..o1 + 4].copy_from_slice(&[10, 20, 30, 255]);
+        let o2 = (3 * 6 + 4) * 4;
+        data[o2..o2 + 4].copy_from_slice(&[40, 50, 60, 255]);
+
+        let out = encode_xcursor_argb(&pix, 2, 1).expect("encoded xcursor");
+        assert_eq!(&out[0..4], b"Xcur");
+        let w = u32::from_le_bytes(out[44..48].try_into().unwrap());
+        let h = u32::from_le_bytes(out[48..52].try_into().unwrap());
+        let hx = u32::from_le_bytes(out[52..56].try_into().unwrap());
+        let hy = u32::from_le_bytes(out[56..60].try_into().unwrap());
+        assert_eq!((w, h, hx, hy), (3, 3, 0, 0));
+        assert_eq!(out.len(), 64 + 3 * 3 * 4);
+        // Pixel (0, 0) in cropped cursor is [B, G, R, A] = [30, 20, 10, 255]
+        assert_eq!(&out[64..68], &[30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn bundled_assets_render_cleanly() {
+        if let Some(frame_path) = liquid_glass_frame_path() {
+            let pix = render_svg_at_size(&frame_path, 320, 180).expect("liquid glass frame");
+            let d = pix.data();
+            // Edge pixel has non-zero alpha; dead center is transparent
+            assert!(d[3] > 0 || d[160 * 4 + 3] > 0);
+            assert_eq!(d[(90 * 320 + 160) * 4 + 3], 0);
+        }
     }
 }

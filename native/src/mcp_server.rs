@@ -11,6 +11,10 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::desk::{
+    capture_png_file, keyboard_key_combo, keyboard_type_text, pointer_click,
+    pointer_double_click, pointer_move, pointer_scroll,
+};
 use crate::display::{
     display_status_with_windows, launch_app, parse_command, start as display_start_inner,
     status as display_status, stop as display_stop_inner,
@@ -18,10 +22,6 @@ use crate::display::{
 use crate::inspector::UnifiedInspector;
 use crate::launcher::{get_installed_applications, search_applications, DesktopEntry};
 use crate::paths::{dock_config_file, get_version, logs_dir};
-use crate::wayland::{
-    capture_png_file, keyboard_key_combo, keyboard_type_text, pointer_click,
-    pointer_double_click, pointer_move, pointer_scroll,
-};
 use crate::wm::{list_windows_async, window_action_async};
 
 const AMICE_INSTRUCTIONS: &str = r#"amice provides an isolated nested Wayland display session (amice-desk) for the agent.
@@ -29,13 +29,15 @@ Apps launched inside the display run in a dedicated sandbox with an isolated GNO
 private D-Bus session, and separate profiles stored under <project_root>/storage/.
 
 Agent Workflow:
-1. Search / discover installed applications: display_search(query="browser")
-2. Launch target app: display_launch("<app_name>") or display_search(query="...", launch_first=True)
-3. Check display & window states: display_status(), display_windows()
-4. Manage multiple windows: display_window(action="minimize|unminimize|maximize|unmaximize|restore|focus|close|minimize_all", window="...")
-5. Inspect UI elements (active foreground window by default, includes colors & layout): display_elements(query="...")
-6. Interact semantically: display_insta_click(name="...", text="...")
-7. Direct input if needed: display_click(x, y), display_type("..."), display_key("...")"#;
+1. Acquire control when automating continuously (optional — input/control tools also auto-acquire): display_control(action="take")
+2. Search / discover installed applications: display_search(query="browser")
+3. Launch target app: display_launch("<app_name>") or display_search(query="...", launch_first=True)
+4. Check display & window states: display_status(), display_windows()
+5. Manage multiple windows: display_window(action="minimize|unminimize|maximize|unmaximize|restore|fullscreen|focus|close|minimize_all", window="...")
+6. Inspect UI elements (active foreground window by default, includes colors & layout): display_elements(query="...")
+7. Interact semantically: display_insta_click(name="...", text="...")
+8. Direct input if needed: display_click(x, y), display_type("..."), display_key("...")
+9. Release control back to the user when finished: display_control(action="release")"#;
 
 fn default_true() -> bool {
     true
@@ -63,6 +65,16 @@ fn default_button_left() -> String {
 }
 fn default_dy_10() -> i32 {
     10
+}
+fn default_control_action() -> String {
+    "status".to_string()
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct DisplayControlArgs {
+    #[serde(default = "default_control_action")]
+    #[schemars(description = "Agent control action: 'take' (lock display & show control gradient), 'release' (hide gradient & restore user input), or 'status'.")]
+    pub action: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -395,7 +407,7 @@ impl AmiceServer {
 
     #[tool(description = "Sense all open compositor windows and their states: id, app_id, app, title, minimized, maximized, activated, fullscreen, visible, occluded, and bbox.")]
     async fn display_windows(&self) -> String {
-        list_windows_async(None, true).await.to_string()
+        list_windows_async(None).await.to_string()
     }
 
     #[tool(description = "Manage multi-window state inside the amice display (minimize, unminimize, maximize, unmaximize, restore, fullscreen, unfullscreen, focus, activate, close, minimize_all, toggle_minimize, toggle_maximize).")]
@@ -406,7 +418,6 @@ impl AmiceServer {
             args.window_id,
             (!args.app.is_empty()).then_some(args.app.as_str()),
             None,
-            true,
         )
         .await
         .to_string()
@@ -425,11 +436,17 @@ impl AmiceServer {
     #[tool(description = "Start the nested amice Wayland display compositor (defaults to Desktop Shell with Dock & App List).")]
     async fn display_start(&self, Parameters(args): Parameters<DisplayStartArgs>) -> String {
         let cmd = parse_command(&args.command);
-        display_start_inner(Some(cmd), None, None).to_string()
+        display_start_inner(Some(cmd), None).to_string()
+    }
+
+    #[tool(description = "Acquire, release, or inspect agent control lock ('take', 'release', 'status'). Shows the control gradient and restricts host user manipulation while active.")]
+    async fn display_control(&self, Parameters(args): Parameters<DisplayControlArgs>) -> String {
+        crate::desk::ctl_agent_control(&args.action).to_string()
     }
 
     #[tool(description = "Launch an application in the amice display. Starts the display if not running.")]
     async fn display_launch(&self, Parameters(args): Parameters<DisplayLaunchArgs>) -> String {
+        crate::desk::engage_agent_control();
         launch_app(&args.command).to_string()
     }
 
@@ -444,7 +461,7 @@ impl AmiceServer {
         let cfg_path = dock_config_file();
 
         let val = if args.action == "list" && args.launch.is_empty() && args.add.is_empty() && args.remove.is_empty() {
-            let win_snap = list_windows_async(None, false).await;
+            let win_snap = list_windows_async(None).await;
             let running_windows = win_snap
                 .get("windows")
                 .and_then(Value::as_array)
@@ -468,7 +485,10 @@ impl AmiceServer {
                 .cloned()
                 .or_else(|| search_applications(&target, "", 1, false).into_iter().next());
             match matched {
-                Some(m) => launch_app(&m.exec),
+                Some(m) => {
+                    crate::desk::engage_agent_control();
+                    launch_app(&m.exec)
+                }
                 None => json!({"ok": false, "error": format!("Application '{}' not found in dock", args.launch)}),
             }
         } else if args.action == "add" || !args.add.is_empty() {
@@ -623,10 +643,12 @@ impl AmiceServer {
         match args.action.as_str() {
             "list" => json!({"ok": true, "tabs": self.inspector.list_tabs().await}),
             "switch" => {
+                crate::desk::engage_agent_control();
                 let ok = self.inspector.switch_tab(&args.target_id).await;
                 json!({"ok": ok, "target_id": args.target_id})
             }
             "new" => {
+                crate::desk::engage_agent_control();
                 let url = if args.url.is_empty() {
                     "about:blank"
                 } else {
@@ -636,6 +658,7 @@ impl AmiceServer {
                 json!({"ok": true, "tab": tab})
             }
             "close" => {
+                crate::desk::engage_agent_control();
                 let ok = self
                     .inspector
                     .close_tab((!args.target_id.is_empty()).then_some(args.target_id.as_str()))
@@ -646,6 +669,7 @@ impl AmiceServer {
                 if args.url.is_empty() {
                     json!({"ok": false, "error": "Missing url argument"})
                 } else {
+                    crate::desk::engage_agent_control();
                     let ok = self.inspector.navigate(&args.url).await;
                     json!({"ok": ok, "navigated_to": args.url})
                 }
@@ -761,7 +785,7 @@ impl AmiceServer {
             return json!({"ok": true, "running": false}).to_string();
         }
         let sock = st.get("socket").and_then(Value::as_str);
-        let win_snap = list_windows_async(sock, false).await;
+        let win_snap = list_windows_async(sock).await;
         let metas = st
             .get("meta")
             .and_then(Value::as_array)

@@ -4,12 +4,14 @@
 //! GPU-resident shell textures, SSD decorations, rounded corners, and clipboard.
 
 mod apps;
+mod ctl;
 mod host;
 mod json;
 mod state;
 mod ui;
 mod wlr;
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::os::fd::{AsFd, AsRawFd};
 use std::process::{Command, Stdio};
@@ -18,6 +20,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use smithay::backend::allocator::Fourcc;
+use smithay::backend::input::{ButtonState, KeyState};
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
@@ -84,13 +87,52 @@ fn parse_args() -> Result<CliArgs, i32> {
         .unwrap_or(28)
         .clamp(0, 64);
 
-    let mut it = std::env::args().skip(1);
+    let args_vec: Vec<String> = std::env::args().skip(1).collect();
+    if args_vec.iter().any(|a| a == "--apps") {
+        let mut query = String::new();
+        let mut category = String::new();
+        let mut limit: usize = 500;
+        let mut i = 0;
+        while i < args_vec.len() {
+            match args_vec[i].as_str() {
+                "--query" => {
+                    i += 1;
+                    if let Some(v) = args_vec.get(i) {
+                        query = v.clone();
+                    }
+                }
+                "--category" => {
+                    i += 1;
+                    if let Some(v) = args_vec.get(i) {
+                        category = v.clone();
+                    }
+                }
+                "--limit" => {
+                    i += 1;
+                    if let Some(v) = args_vec.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                        limit = v.clamp(1, 2000);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let all = apps::load_installed_applications();
+        let matches = apps::search_apps(&all, &query, &category, limit);
+        let mut out = String::with_capacity(4096);
+        apps::push_apps_json(&mut out, &matches, all.len(), &query, &category);
+        println!("{out}");
+        return Err(0);
+    }
+
+    let mut it = args_vec.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
                     "amice-desk — pure-Rust nested Wayland compositor & desktop\n\n\
-                     USAGE:\n  amice-desk [--socket wayland-N] [--size WxH] [--corner-radius R] [-s <cmd>]"
+                     USAGE:\n  amice-desk [--socket wayland-N] [--size WxH] [--corner-radius R] [-s <cmd>]\n  \
+                     amice-desk --apps [--query Q] [--category C] [--limit N]"
                 );
                 return Err(0);
             }
@@ -110,9 +152,6 @@ fn parse_args() -> Result<CliArgs, i32> {
             }
             "-s" | "--startup" => {
                 startup_cmd = it.next();
-            }
-            "-C" => {
-                let _ = it.next(); // accept labwc-style -C for drop-in invocations
             }
             other => {
                 eprintln!("amice-desk: ignoring unknown option {other}");
@@ -320,7 +359,21 @@ fn compose_elements(
         }
     }
 
-    // 2. Layer-shell Overlay / Top layers
+    // 2. Liquid-glass perimeter gradient overlay (shown ONLY when agent takes control)
+    if state.agent_control.active {
+        upload_pending_texture(
+            renderer,
+            &mut state.wallpaper.frame_pending,
+            &mut state.wallpaper.frame_texture,
+        );
+        push_texture_element(
+            &mut elements,
+            &state.wallpaper.frame_texture,
+            Point::<f64, Physical>::from((0.0, 0.0)),
+        );
+    }
+
+    // 3. Layer-shell Overlay / Top layers
     let layer_map = layer_map_for_output(&state.output);
     let mut lower_layers = Vec::new();
     for layer in layer_map.layers().rev() {
@@ -443,6 +496,33 @@ fn compose_elements(
     elements
 }
 
+fn render_pass_capture(
+    backend: &mut HostBackend,
+    state: &mut DeskState,
+    phys_size: Size<i32, Physical>,
+    damage: Rectangle<i32, Physical>,
+    corner_cuts: &[Rectangle<i32, Physical>],
+    include_cursor: bool,
+    capture: bool,
+) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    let (renderer, mut framebuffer) = backend.bind()?;
+    let elements = compose_elements(renderer, state, include_cursor);
+    {
+        let mut frame = renderer.render(&mut framebuffer, phys_size, Transform::Flipped180)?;
+        frame.clear(Color32F::TRANSPARENT, &[damage])?;
+        draw_render_elements(&mut frame, 1.0, &elements, &[damage])?;
+        if !corner_cuts.is_empty() {
+            frame.clear(Color32F::TRANSPARENT, corner_cuts)?;
+        }
+        let _ = frame.finish()?;
+    }
+    if capture {
+        Ok(capture_framebuffer_rgba(renderer, &framebuffer, phys_size))
+    } else {
+        Ok(None)
+    }
+}
+
 fn capture_framebuffer_rgba(
     renderer: &mut GlesRenderer,
     fb: &smithay::backend::renderer::gles::GlesTarget<'_>,
@@ -526,6 +606,90 @@ fn spawn_startup_cmd(cmd_str: &str, socket_name: &str) {
     let _ = cmd.spawn();
 }
 
+#[derive(Default)]
+struct HostInputGate {
+    held_keys: HashSet<u32>,
+    held_buttons: HashSet<u32>,
+}
+
+impl HostInputGate {
+    fn allow_code(held: &mut HashSet<u32>, code: u32, pressed: bool, agent_controlled: bool) -> bool {
+        if !agent_controlled {
+            if pressed {
+                held.insert(code);
+            } else {
+                held.remove(&code);
+            }
+            true
+        } else if !pressed {
+            held.remove(&code)
+        } else {
+            false
+        }
+    }
+
+    fn dispatch(&mut self, event: HostEvent, state: &mut DeskState) {
+        match event {
+            HostEvent::Resized { width, height } => {
+                state.resize_output(width, height);
+            }
+            HostEvent::CloseRequested => {
+                RUNNING.store(false, Ordering::SeqCst);
+            }
+            HostEvent::Redraw | HostEvent::Focus => {
+                state.needs_redraw = true;
+            }
+            HostEvent::Keyboard {
+                keycode,
+                state: key_state,
+                time_msec,
+            } => {
+                let restricted = state.is_agent_controlled();
+                if Self::allow_code(
+                    &mut self.held_keys,
+                    keycode.raw(),
+                    key_state == KeyState::Pressed,
+                    restricted,
+                ) {
+                    state.handle_physical_key(keycode, key_state, time_msec);
+                }
+            }
+            HostEvent::PointerMotion { loc, time_msec } => {
+                if !state.is_agent_controlled() {
+                    state.handle_pointer_motion_abs(loc, time_msec);
+                }
+            }
+            HostEvent::PointerButton {
+                button,
+                state: btn_state,
+                time_msec,
+            } => {
+                let restricted = state.is_agent_controlled();
+                if Self::allow_code(
+                    &mut self.held_buttons,
+                    button,
+                    btn_state == ButtonState::Pressed,
+                    restricted,
+                ) {
+                    state.handle_pointer_button(button, btn_state, time_msec);
+                }
+            }
+            HostEvent::PointerAxis {
+                dx,
+                dy,
+                discrete_x,
+                discrete_y,
+                source,
+                time_msec,
+            } => {
+                if !state.is_agent_controlled() {
+                    state.handle_pointer_axis(dx, dy, discrete_x, discrete_y, source, time_msec);
+                }
+            }
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     limit_allocator_retention();
     prefer_mesa_driver();
@@ -539,6 +703,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dh = display.handle();
 
     let mut state = DeskState::new(&dh, socket_name.clone(), args.width, args.height);
+    let mut ctl = ctl::CtlServer::bind(&socket_name);
 
     let mut backend = HostBackend::connect_and_open(
         args.width,
@@ -578,47 +743,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let _ = std::io::stdout().flush();
 
-    // Unused Space variable helper suppress
+    let mut input_gate = HostInputGate::default();
+
     while RUNNING.load(Ordering::SeqCst) {
         for event in backend.pump_events()? {
-            match event {
-                HostEvent::Resized { width, height } => {
-                    state.resize_output(width, height);
-                }
-                HostEvent::CloseRequested => {
-                    RUNNING.store(false, Ordering::SeqCst);
-                }
-                HostEvent::Redraw | HostEvent::Focus => {
-                    state.needs_redraw = true;
-                }
-                HostEvent::Keyboard {
-                    keycode,
-                    state: key_state,
-                    time_msec,
-                } => {
-                    state.handle_physical_key(keycode, key_state, time_msec);
-                }
-                HostEvent::PointerMotion { loc, time_msec } => {
-                    state.handle_pointer_motion_abs(loc, time_msec);
-                }
-                HostEvent::PointerButton {
-                    button,
-                    state: btn_state,
-                    time_msec,
-                } => {
-                    state.handle_pointer_button(button, btn_state, time_msec);
-                }
-                HostEvent::PointerAxis {
-                    dx,
-                    dy,
-                    discrete_x,
-                    discrete_y,
-                    source,
-                    time_msec,
-                } => {
-                    state.handle_pointer_axis(dx, dy, discrete_x, discrete_y, source, time_msec);
-                }
-            }
+            input_gate.dispatch(event, &mut state);
         }
 
         while let Some(stream) = listener.accept()? {
@@ -631,52 +760,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         display.dispatch_clients(&mut state)?;
+        if let Some(ref mut ctl_srv) = ctl {
+            ctl_srv.poll(&mut state, &mut last_draw);
+        }
         state.sync_external_state();
 
         let phys_size = backend.window_size();
         let damage = Rectangle::from_size(phys_size);
         let corner_cuts = corner_cut_rects(phys_size, args.corner_radius);
 
-        // Screencopy passes run before the visible swap pass so GlesRenderer::map_texture's
+        // Offscreen/screencopy passes run before the visible swap pass so GlesRenderer::map_texture's
         // egl.make_current(EGL_NO_SURFACE) never leaves the swap surface unbound at submit().
-        if state.screencopy.has_pending_cursorless() {
+        let want_ctl_no_cursor = ctl
+            .as_ref()
+            .is_some_and(|c| c.pending_screenshots.iter().any(|s| !s.include_cursor));
+        if state.screencopy.has_pending_cursorless() || want_ctl_no_cursor {
             state.needs_redraw = true;
-            let (renderer, mut framebuffer) = backend.bind()?;
-            let elements = compose_elements(renderer, &mut state, false);
+            if let Some(rgba) =
+                render_pass_capture(&mut backend, &mut state, phys_size, damage, &corner_cuts, false, true)?
             {
-                let mut frame = renderer.render(&mut framebuffer, phys_size, Transform::Flipped180)?;
-                frame.clear(Color32F::TRANSPARENT, &[damage])?;
-                draw_render_elements(&mut frame, 1.0, &elements, &[damage])?;
-                if !corner_cuts.is_empty() {
-                    frame.clear(Color32F::TRANSPARENT, &corner_cuts)?;
+                if state.screencopy.has_pending_cursorless() {
+                    state.screencopy.fulfill_copies(false, phys_size.w, phys_size.h, &rgba);
                 }
-                let _ = frame.finish()?;
-            }
-            if let Some(rgba) = capture_framebuffer_rgba(renderer, &framebuffer, phys_size) {
-                state.screencopy.fulfill_copies(false, phys_size.w, phys_size.h, &rgba);
+                if let Some(ref mut ctl_srv) = ctl {
+                    let mut keep = Vec::new();
+                    for pend in ctl_srv.pending_screenshots.drain(..) {
+                        if !pend.include_cursor {
+                            ctl::write_screenshot_reply(pend, phys_size.w, phys_size.h, &rgba);
+                        } else {
+                            keep.push(pend);
+                        }
+                    }
+                    ctl_srv.pending_screenshots = keep;
+                }
             }
         }
 
-        if state.screencopy.has_pending_with_cursor() {
+        let want_ctl_cursor = ctl
+            .as_ref()
+            .is_some_and(|c| c.pending_screenshots.iter().any(|s| s.include_cursor));
+        if state.screencopy.has_pending_with_cursor() || want_ctl_cursor {
             state.needs_redraw = true;
-            let (renderer, mut framebuffer) = backend.bind()?;
-            let elements = compose_elements(renderer, &mut state, true);
+            if let Some(rgba) =
+                render_pass_capture(&mut backend, &mut state, phys_size, damage, &corner_cuts, true, true)?
             {
-                let mut frame = renderer.render(&mut framebuffer, phys_size, Transform::Flipped180)?;
-                frame.clear(Color32F::TRANSPARENT, &[damage])?;
-                draw_render_elements(&mut frame, 1.0, &elements, &[damage])?;
-                if !corner_cuts.is_empty() {
-                    frame.clear(Color32F::TRANSPARENT, &corner_cuts)?;
+                if state.screencopy.has_pending_with_cursor() {
+                    state.screencopy.fulfill_copies(true, phys_size.w, phys_size.h, &rgba);
                 }
-                let _ = frame.finish()?;
-            }
-            if let Some(rgba) = capture_framebuffer_rgba(renderer, &framebuffer, phys_size) {
-                state.screencopy.fulfill_copies(true, phys_size.w, phys_size.h, &rgba);
+                if let Some(ref mut ctl_srv) = ctl {
+                    for pend in ctl_srv.pending_screenshots.drain(..) {
+                        ctl::write_screenshot_reply(pend, phys_size.w, phys_size.h, &rgba);
+                    }
+                }
             }
         }
 
-        // Redraw only on change and wait on host/client fds to keep idle CPU near zero.
-        // Screencopy rebinds the surface above, so it must be followed by a visible pass.
+        // Redraw only on change and wait on host/client/ctl fds to keep idle CPU near zero.
+        // Capture passes rebind the surface above, so they must be followed by a visible pass.
         if !state.needs_redraw {
             display.flush_clients()?;
             let idle_ms = if last_draw.elapsed().as_millis() > 500 {
@@ -684,7 +824,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 16
             };
-            backend.wait_idle(display.as_fd().as_raw_fd(), listener.as_raw_fd(), idle_ms)?;
+            backend.wait_idle(
+                display.as_fd().as_raw_fd(),
+                listener.as_raw_fd(),
+                ctl.as_ref().map(|c| c.raw_fd()),
+                idle_ms,
+            )?;
             continue;
         }
         // compose_elements sets the flag again while the keystroke card is animating.
@@ -692,19 +837,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_draw = Instant::now();
 
         // Main visible frame pass (leaves egl_surface bound as current before backend.submit)
-        {
-            let (renderer, mut framebuffer) = backend.bind()?;
-            let elements = compose_elements(renderer, &mut state, true);
-            {
-                let mut frame = renderer.render(&mut framebuffer, phys_size, Transform::Flipped180)?;
-                frame.clear(Color32F::TRANSPARENT, &[damage])?;
-                draw_render_elements(&mut frame, 1.0, &elements, &[damage])?;
-                if !corner_cuts.is_empty() {
-                    frame.clear(Color32F::TRANSPARENT, &corner_cuts)?;
-                }
-                let _ = frame.finish()?;
-            }
-        }
+        let _ = render_pass_capture(&mut backend, &mut state, phys_size, damage, &corner_cuts, true, false)?;
 
         let now_ms = start_time.elapsed().as_millis() as u32;
         send_frame_callbacks(&state, now_ms);
@@ -728,4 +861,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_input_gate_blocks_presses_during_agent_control_but_allows_held_releases() {
+        let mut gate = HostInputGate::default();
+        // User presses key 30 in normal mode
+        assert!(HostInputGate::allow_code(&mut gate.held_keys, 30, true, false));
+        // Agent takes control -> new presses are blocked, unknown releases are blocked,
+        // but releasing pre-held key 30 succeeds once (never stuck)
+        assert!(!HostInputGate::allow_code(&mut gate.held_keys, 31, true, true));
+        assert!(!HostInputGate::allow_code(&mut gate.held_keys, 31, false, true));
+        assert!(HostInputGate::allow_code(&mut gate.held_keys, 30, false, true));
+        assert!(!HostInputGate::allow_code(&mut gate.held_keys, 30, false, true));
+    }
 }

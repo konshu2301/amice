@@ -220,11 +220,9 @@ impl Dispatch<WlRegistry, ()> for HostWaylandState {
                             Some(registry.bind::<XdgWmBase, _, _>(name, version.min(5), qh, ()));
                     }
                 }
-                "wl_seat" => {
-                    if state.seat.is_none() {
-                        state.seat =
-                            Some(registry.bind::<WlSeat, _, _>(name, version.min(8), qh, ()));
-                    }
+                "wl_seat" if state.seat.is_none() => {
+                    state.seat =
+                        Some(registry.bind::<WlSeat, _, _>(name, version.min(8), qh, ()));
                 }
                 _ => {}
             }
@@ -771,11 +769,12 @@ impl HostBackend {
     }
 
     /// Wait until either the host Wayland socket, the nested Wayland display,
-    /// or the listening socket has activity (or `timeout_ms` elapses).
+    /// the listening socket, or an optional control fd has activity (or `timeout_ms` elapses).
     pub fn wait_idle(
         &mut self,
         nested_display_fd: RawFd,
         listener_fd: RawFd,
+        extra_fd: Option<RawFd>,
         timeout_ms: i32,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if self.queue.dispatch_pending(&mut self.wl_state)? > 0
@@ -787,23 +786,29 @@ impl HostBackend {
         let Some(guard) = self.queue.prepare_read() else {
             return Ok(());
         };
-        let mut fds = [
-            PollFd {
-                fd: guard.connection_fd().as_raw_fd(),
+        let mut fds = Vec::with_capacity(4);
+        fds.push(PollFd {
+            fd: guard.connection_fd().as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        });
+        fds.push(PollFd {
+            fd: nested_display_fd,
+            events: POLLIN,
+            revents: 0,
+        });
+        fds.push(PollFd {
+            fd: listener_fd,
+            events: POLLIN,
+            revents: 0,
+        });
+        if let Some(efd) = extra_fd {
+            fds.push(PollFd {
+                fd: efd,
                 events: POLLIN,
                 revents: 0,
-            },
-            PollFd {
-                fd: nested_display_fd,
-                events: POLLIN,
-                revents: 0,
-            },
-            PollFd {
-                fd: listener_fd,
-                events: POLLIN,
-                revents: 0,
-            },
-        ];
+            });
+        }
         if poll_fds(&mut fds, timeout_ms)? > 0 && fds[0].revents != 0 {
             read_and_dispatch(guard, &mut self.queue, &mut self.wl_state)?;
         }

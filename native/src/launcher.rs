@@ -3,8 +3,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use goblin::elf::Elf;
 use serde::{Deserialize, Serialize};
@@ -76,7 +75,8 @@ impl AppSpec {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DesktopEntry {
     pub id: String,
     pub name: String,
@@ -91,22 +91,6 @@ pub struct DesktopEntry {
     pub keywords: Vec<String>,
     pub terminal: bool,
     pub desktop_file: String,
-}
-
-struct CatalogCache {
-    fetched_at: Option<Instant>,
-    apps: Vec<DesktopEntry>,
-}
-
-static CATALOG_CACHE: OnceLock<Mutex<CatalogCache>> = OnceLock::new();
-
-fn cache_lock() -> &'static Mutex<CatalogCache> {
-    CATALOG_CACHE.get_or_init(|| {
-        Mutex::new(CatalogCache {
-            fetched_at: None,
-            apps: Vec::new(),
-        })
-    })
 }
 
 pub fn load_app_registry() -> HashMap<String, AppSpec> {
@@ -558,171 +542,8 @@ pub fn resolve_profile_dir(app_name: &str, session_id: Option<&str>) -> PathBuf 
     target
 }
 
-pub fn get_desktop_search_dirs() -> Vec<PathBuf> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    let mut dirs = vec![
-        PathBuf::from(&home).join(".local/share/applications"),
-        PathBuf::from("/usr/local/share/applications"),
-        PathBuf::from("/usr/share/applications"),
-        PathBuf::from("/var/lib/snapd/desktop/applications"),
-        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
-        PathBuf::from(&home).join(".local/share/flatpak/exports/share/applications"),
-    ];
-    if let Ok(xdg_data) = std::env::var("XDG_DATA_DIRS") {
-        for p in xdg_data.split(':') {
-            let trimmed = p.trim();
-            if !trimmed.is_empty() {
-                let cand = PathBuf::from(trimmed).join("applications");
-                if !dirs.contains(&cand) {
-                    dirs.push(cand);
-                }
-            }
-        }
-    }
-    dirs.into_iter().filter(|d| d.exists()).collect()
-}
-
-fn strip_field_codes(raw_exec: &str) -> String {
-    let mut out = String::with_capacity(raw_exec.len());
-    let bytes = raw_exec.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 1 < bytes.len() && (bytes[i + 1] as char).is_ascii_alphabetic() {
-            i += 2;
-            continue;
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    out.trim().to_string()
-}
-
-pub fn parse_desktop_file(file_path: &Path) -> Option<DesktopEntry> {
-    let raw = fs::read_to_string(file_path).ok()?;
-    let mut in_entry = false;
-    let mut data: HashMap<String, String> = HashMap::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_entry = trimmed == "[Desktop Entry]";
-            continue;
-        }
-        if in_entry {
-            if let Some((k, v)) = trimmed.split_once('=') {
-                let k = k.trim();
-                if k.contains('[') {
-                    continue;
-                }
-                data.entry(k.to_string())
-                    .or_insert_with(|| v.trim().to_string());
-            }
-        }
-    }
-
-    if data.get("Type").map(String::as_str).unwrap_or("Application") != "Application" {
-        return None;
-    }
-    let raw_exec = data.get("Exec")?.clone();
-    let name = data.get("Name")?.clone();
-    if raw_exec.is_empty() || name.is_empty() {
-        return None;
-    }
-    if data
-        .get("NoDisplay")
-        .is_some_and(|s| s.eq_ignore_ascii_case("true"))
-        || data
-            .get("Hidden")
-            .is_some_and(|s| s.eq_ignore_ascii_case("true"))
-    {
-        return None;
-    }
-
-    let clean_exec = strip_field_codes(&raw_exec);
-    let cmd_tokens: Vec<String> = clean_exec.split_whitespace().map(ToString::to_string).collect();
-    if cmd_tokens.is_empty() {
-        return None;
-    }
-    let id = file_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("app")
-        .to_string();
-
-    Some(DesktopEntry {
-        id,
-        name,
-        generic_name: data.get("GenericName").cloned().unwrap_or_default(),
-        comment: data.get("Comment").cloned().unwrap_or_default(),
-        command: cmd_tokens[0].clone(),
-        exec: clean_exec,
-        args: cmd_tokens,
-        icon: data.get("Icon").cloned().unwrap_or_default(),
-        wm_class: data.get("StartupWMClass").cloned().unwrap_or_default(),
-        categories: data
-            .get("Categories")
-            .map(|c| {
-                c.split(';')
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        keywords: data
-            .get("Keywords")
-            .map(|c| {
-                c.split(';')
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        terminal: data
-            .get("Terminal")
-            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
-        desktop_file: file_path.to_string_lossy().to_string(),
-    })
-}
-
 pub fn get_installed_applications(force_refresh: bool) -> Vec<DesktopEntry> {
-    let lock = cache_lock();
-    if !force_refresh {
-        if let Ok(guard) = lock.lock() {
-            if let Some(ts) = guard.fetched_at {
-                if ts.elapsed().as_secs_f64() < 15.0 && !guard.apps.is_empty() {
-                    return guard.apps.clone();
-                }
-            }
-        }
-    }
-
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut apps: Vec<DesktopEntry> = Vec::new();
-    for dir in get_desktop_search_dirs() {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            if let Some(parsed) = parse_desktop_file(&p) {
-                let key = parsed.name.to_lowercase();
-                if seen.insert(key) {
-                    apps.push(parsed);
-                }
-            }
-        }
-    }
-
-    if let Ok(mut guard) = lock.lock() {
-        guard.fetched_at = Some(Instant::now());
-        guard.apps = apps.clone();
-    }
-    apps
+    search_applications("", "", 2000, force_refresh)
 }
 
 pub fn search_applications(
@@ -731,104 +552,11 @@ pub fn search_applications(
     limit: usize,
     force_refresh: bool,
 ) -> Vec<DesktopEntry> {
-    let all_apps = get_installed_applications(force_refresh);
-    let q = query.trim().to_lowercase();
-    let q_norm = q.replace([' ', '-', '_'], "");
-    let cat_q = category.trim().to_lowercase();
-    let is_short = q.len() <= 2;
-
-    let mut scored: Vec<(i32, DesktopEntry)> = Vec::new();
-    for app in all_apps {
-        let cats_lower: Vec<String> = app.categories.iter().map(|c| c.to_lowercase()).collect();
-        if !cat_q.is_empty() && !cats_lower.iter().any(|c| c.contains(&cat_q)) {
-            continue;
-        }
-        if q.is_empty() {
-            scored.push((100, app));
-            continue;
-        }
-
-        let name = app.name.to_lowercase();
-        let name_norm = name.replace([' ', '-', '_'], "");
-        let gen_name = app.generic_name.to_lowercase();
-        let comment = app.comment.to_lowercase();
-        let cmd = Path::new(&app.command)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&app.command)
-            .to_lowercase();
-        let stem = app.id.to_lowercase();
-        let wm_class = app.wm_class.to_lowercase();
-        let keywords: Vec<String> = app.keywords.iter().map(|k| k.to_lowercase()).collect();
-
-        let mut score = 0;
-        if q == name || (!q_norm.is_empty() && q_norm == name_norm) {
-            score += 250;
-        } else if name.starts_with(&q) || (!q_norm.is_empty() && name_norm.starts_with(&q_norm)) {
-            score += 140;
-        } else if name.split_whitespace().any(|w| w.starts_with(&q)) {
-            score += 110;
-        } else if !is_short && name.contains(&q) {
-            score += 70;
-        }
-
-        if q == gen_name {
-            score += 130;
-        } else if gen_name.starts_with(&q)
-            || gen_name.split_whitespace().any(|w| w.starts_with(&q))
-        {
-            score += 90;
-        } else if !is_short && gen_name.contains(&q) {
-            score += 60;
-        }
-
-        if q == cmd || q == stem || (!wm_class.is_empty() && q == wm_class) {
-            score += 160;
-        } else if cmd.starts_with(&q)
-            || stem.starts_with(&q)
-            || (!wm_class.is_empty() && wm_class.starts_with(&q))
-        {
-            score += 100;
-        } else if !is_short
-            && (cmd.contains(&q) || stem.contains(&q) || (!wm_class.is_empty() && wm_class.contains(&q)))
-        {
-            score += 50;
-        }
-
-        for kw in &keywords {
-            if q == *kw {
-                score += 80;
-            } else if kw.starts_with(&q) || kw.split_whitespace().any(|w| w.starts_with(&q)) {
-                score += 50;
-            } else if !is_short && kw.contains(&q) {
-                score += 30;
-            }
-        }
-
-        for cat in &cats_lower {
-            if q == *cat {
-                score += 40;
-            } else if !is_short && cat.contains(&q) {
-                score += 20;
-            }
-        }
-
-        if !is_short && comment.contains(&q) {
-            score += 15;
-        }
-
-        if score > 0 {
-            scored.push((score, app));
-        }
-    }
-
-    if q.is_empty() {
-        scored.sort_by(|a, b| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()));
-    } else {
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
-    }
-
-    scored.into_iter().take(limit).map(|(_, app)| app).collect()
+    let val = crate::desk::apps_query(query, category, limit, force_refresh);
+    val.get("applications")
+        .cloned()
+        .and_then(|arr| serde_json::from_value::<Vec<DesktopEntry>>(arr).ok())
+        .unwrap_or_default()
 }
 
 pub fn resolve_desktop_entry(name_query: &str) -> Option<Vec<String>> {
@@ -840,6 +568,21 @@ pub fn resolve_desktop_entry(name_query: &str) -> Option<Vec<String>> {
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+const BINARY_RUNTIME_MARKERS: &[(&[&str], RuntimeType)] = &[
+    (&["libxul.so", "XRE_main"], RuntimeType::Gecko),
+    (&["ELECTRON_RUN_AS_NODE", "app.asar"], RuntimeType::Electron),
+    (&["libQt6", "libQt5", "QtCore", "QApplication"], RuntimeType::Qt),
+    (&["libgtk-3", "libgtk-4", "gtk_init"], RuntimeType::Gtk),
+    (&["libwebkit2gtk", "webkit_web_view"], RuntimeType::TauriWebkit),
+    (&["ChromeMain", "libcontent"], RuntimeType::Chromium),
+];
+
+fn match_runtime_marker(mut has_marker: impl FnMut(&str) -> bool) -> Option<RuntimeType> {
+    BINARY_RUNTIME_MARKERS.iter().find_map(|(patterns, rt)| {
+        patterns.iter().any(|pat| has_marker(pat)).then_some(*rt)
+    })
 }
 
 pub fn detect_runtime_from_binary(exe_path: &str) -> RuntimeType {
@@ -903,57 +646,15 @@ pub fn detect_runtime_from_binary(exe_path: &str) -> RuntimeType {
                     markers.push(name);
                 }
             }
-            for m in &markers {
-                if m.contains("libxul.so") || m.contains("XRE_main") {
-                    return RuntimeType::Gecko;
-                }
-                if m.contains("ELECTRON_RUN_AS_NODE") || m.contains("app.asar") {
-                    return RuntimeType::Electron;
-                }
-                if m.contains("libQt6") || m.contains("libQt5") || m.contains("QtCore") || m.contains("QApplication") {
-                    return RuntimeType::Qt;
-                }
-                if m.contains("libgtk-3") || m.contains("libgtk-4") || m.contains("gtk_init") {
-                    return RuntimeType::Gtk;
-                }
-                if m.contains("libwebkit2gtk") || m.contains("webkit_web_view") {
-                    return RuntimeType::TauriWebkit;
-                }
-                if m.contains("ChromeMain") || m.contains("libcontent") {
-                    return RuntimeType::Chromium;
-                }
+            if let Some(rt) = match_runtime_marker(|pat| markers.iter().any(|m| m.contains(pat))) {
+                return rt;
             }
         }
     }
 
     // Fallback raw marker scan
-    if contains_subslice(&head_buf, b"libxul.so") || contains_subslice(&head_buf, b"XRE_main") {
-        return RuntimeType::Gecko;
-    }
-    if contains_subslice(&head_buf, b"ELECTRON_RUN_AS_NODE") || contains_subslice(&head_buf, b"app.asar") {
-        return RuntimeType::Electron;
-    }
-    if contains_subslice(&head_buf, b"libQt6")
-        || contains_subslice(&head_buf, b"libQt5")
-        || contains_subslice(&head_buf, b"QtCore")
-        || contains_subslice(&head_buf, b"QApplication")
-    {
-        return RuntimeType::Qt;
-    }
-    if contains_subslice(&head_buf, b"libgtk-3")
-        || contains_subslice(&head_buf, b"libgtk-4")
-        || contains_subslice(&head_buf, b"gtk_init")
-    {
-        return RuntimeType::Gtk;
-    }
-    if contains_subslice(&head_buf, b"libwebkit2gtk") || contains_subslice(&head_buf, b"webkit_web_view") {
-        return RuntimeType::TauriWebkit;
-    }
-    if contains_subslice(&head_buf, b"ChromeMain") || contains_subslice(&head_buf, b"libcontent") {
-        return RuntimeType::Chromium;
-    }
-
-    RuntimeType::Generic
+    match_runtime_marker(|pat| contains_subslice(&head_buf, pat.as_bytes()))
+        .unwrap_or(RuntimeType::Generic)
 }
 
 pub fn resolve_app_spec(exe_path: &str) -> AppSpec {

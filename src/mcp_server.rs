@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::desk::{
+use crate::client::{
     capture_png_file, keyboard_key_combo, keyboard_type_text, pointer_click,
     pointer_double_click, pointer_move, pointer_scroll,
 };
@@ -441,12 +441,12 @@ impl AmiceServer {
 
     #[tool(description = "Acquire, release, or inspect agent control lock ('take', 'release', 'status'). Shows the control gradient and restricts host user manipulation while active.")]
     async fn display_control(&self, Parameters(args): Parameters<DisplayControlArgs>) -> String {
-        crate::desk::ctl_agent_control(&args.action).to_string()
+        crate::client::ctl_agent_control(&args.action).to_string()
     }
 
     #[tool(description = "Launch an application in the amice display. Starts the display if not running.")]
     async fn display_launch(&self, Parameters(args): Parameters<DisplayLaunchArgs>) -> String {
-        crate::desk::engage_agent_control();
+        crate::client::engage_agent_control();
         launch_app(&args.command).to_string()
     }
 
@@ -486,7 +486,7 @@ impl AmiceServer {
                 .or_else(|| search_applications(&target, "", 1, false).into_iter().next());
             match matched {
                 Some(m) => {
-                    crate::desk::engage_agent_control();
+                    crate::client::engage_agent_control();
                     launch_app(&m.exec)
                 }
                 None => json!({"ok": false, "error": format!("Application '{}' not found in dock", args.launch)}),
@@ -643,12 +643,12 @@ impl AmiceServer {
         match args.action.as_str() {
             "list" => json!({"ok": true, "tabs": self.inspector.list_tabs().await}),
             "switch" => {
-                crate::desk::engage_agent_control();
+                crate::client::engage_agent_control();
                 let ok = self.inspector.switch_tab(&args.target_id).await;
                 json!({"ok": ok, "target_id": args.target_id})
             }
             "new" => {
-                crate::desk::engage_agent_control();
+                crate::client::engage_agent_control();
                 let url = if args.url.is_empty() {
                     "about:blank"
                 } else {
@@ -658,7 +658,7 @@ impl AmiceServer {
                 json!({"ok": true, "tab": tab})
             }
             "close" => {
-                crate::desk::engage_agent_control();
+                crate::client::engage_agent_control();
                 let ok = self
                     .inspector
                     .close_tab((!args.target_id.is_empty()).then_some(args.target_id.as_str()))
@@ -669,7 +669,7 @@ impl AmiceServer {
                 if args.url.is_empty() {
                     json!({"ok": false, "error": "Missing url argument"})
                 } else {
-                    crate::desk::engage_agent_control();
+                    crate::client::engage_agent_control();
                     let ok = self.inspector.navigate(&args.url).await;
                     json!({"ok": ok, "navigated_to": args.url})
                 }

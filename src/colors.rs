@@ -318,7 +318,7 @@ pub fn annotate_elements_and_layout(
     wayland_socket: Option<&str>,
     cdp_layout: Option<&Value>,
 ) -> Value {
-    let frame = crate::desk::capture_screen_rgb(wayland_socket).ok();
+    let frame = crate::client::capture_screen_rgb(wayland_socket).ok();
     let mut layout = match frame.as_ref() {
         Some(f) => extract_layout_colors(f, window_bbox, 6),
         None => json!({}),

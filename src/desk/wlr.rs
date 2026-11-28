@@ -43,7 +43,7 @@ use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::shm::{with_buffer_contents_mut, BufferData};
 use xkbcommon::xkb;
 
-use crate::state::DeskState;
+use crate::desk::state::DeskState;
 
 // =========================================================================
 // 1. zwlr_foreign_toplevel_manager_v1

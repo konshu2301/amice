@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::colors::RgbFrame;
 use crate::display::status;
-use crate::paths::{desk_binary_path, runtime_dir};
+use crate::paths::{amice_binary, runtime_dir};
 
 /// Resolve the active `amice-desk` socket name, or explain why control/state is unavailable.
 fn active_desk_socket(socket: Option<&str>) -> Result<String, Value> {
@@ -457,9 +457,9 @@ pub fn apps_query(query: &str, category: &str, limit: usize, refresh: bool) -> V
     if let Ok(val) = ctl_send_ok(None, &req, 1500) {
         return val;
     }
-    let bin = desk_binary_path().unwrap_or_else(|| "amice-desk".into());
-    let mut cmd = std::process::Command::new(bin);
+    let mut cmd = std::process::Command::new(amice_binary());
     cmd.args([
+        "desk",
         "--apps",
         "--query",
         query,

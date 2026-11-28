@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,7 +13,8 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
-use crate::json;
+use crate::desk::json;
+use crate::paths::{find_in_path, project_root, storage_dir};
 
 pub const DEFAULT_DESKTOP: &str = "ubuntu:GNOME";
 
@@ -54,35 +54,6 @@ pub struct DockPinEntry {
     pub exec: String,
 }
 
-pub fn project_root() -> PathBuf {
-    if let Ok(env_root) = std::env::var("AMICE_ROOT") {
-        let p = PathBuf::from(env_root);
-        if p.exists() {
-            return p;
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            if anc.join("assets").is_dir() {
-                return anc.to_path_buf();
-            }
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        for anc in cwd.ancestors() {
-            if anc.join("assets").is_dir() {
-                return anc.to_path_buf();
-            }
-        }
-        return cwd;
-    }
-    PathBuf::from(".")
-}
-
-pub fn storage_dir() -> PathBuf {
-    project_root().join("storage")
-}
-
 pub fn assets_dir() -> PathBuf {
     project_root().join("assets")
 }
@@ -95,32 +66,6 @@ fn host_config_home() -> PathBuf {
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     PathBuf::from(home).join(".config")
-}
-
-fn find_in_path(bin: &str) -> Option<PathBuf> {
-    if bin.contains('/') {
-        let p = Path::new(bin);
-        if p.is_file() {
-            if let Ok(md) = fs::metadata(p) {
-                if md.permissions().mode() & 0o111 != 0 {
-                    return Some(p.to_path_buf());
-                }
-            }
-        }
-        return None;
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(bin);
-        if cand.is_file() {
-            if let Ok(md) = fs::metadata(&cand) {
-                if md.permissions().mode() & 0o111 != 0 {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn current_desktops() -> HashSet<String> {

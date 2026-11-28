@@ -72,14 +72,14 @@ use smithay::{
 };
 use xkbcommon::xkb::Keysym;
 
-use crate::apps::{
+use crate::desk::apps::{
     desktop_dir_snapshot, launch_app, load_installed_applications, DesktopApp, HostSync, IconCache,
 };
-use crate::ui::{
+use crate::desk::ui::{
     DockWindowInfo, PointerAndHudRenderer, ShellUi, SsdRenderer, TitlebarHit, UiHit,
     WallpaperRenderer, SSD_BORDER, SSD_TITLEBAR_HEIGHT,
 };
-use crate::wlr::{
+use crate::desk::wlr::{
     ForeignToplevelManagerState, ScreencopyState, ToplevelSnapshot, VirtualKeyboardState,
     VirtualPointerState,
 };
@@ -820,9 +820,9 @@ impl DeskState {
         );
         text.push_str(",\"grid\":{\"visible\":");
         let _ = write!(text, "{grid_vis},\"search_text\":");
-        crate::json::push_quoted(&mut text, search_text);
+        crate::desk::json::push_quoted(&mut text, search_text);
         let _ = write!(text, ",\"search_focused\":{search_focused},\"category\":");
-        crate::json::push_quoted(&mut text, cat_name);
+        crate::desk::json::push_quoted(&mut text, cat_name);
         let _ = write!(
             text,
             ",\"scroll_y\":{:.1},\"max_scroll_y\":{:.1},\"total_matches\":{}}}",
@@ -847,9 +847,9 @@ impl DeskState {
                                occluded: bool| {
             out.push_str("{\"id\":");
             let _ = write!(out, "{},\"app_id\":", mw.id);
-            crate::json::push_quoted(out, app_id);
+            crate::desk::json::push_quoted(out, app_id);
             out.push_str(",\"title\":");
-            crate::json::push_quoted(out, title);
+            crate::desk::json::push_quoted(out, title);
             out.push_str(",\"bbox\":");
             push_rect_json(out, bbox);
             out.push_str(",\"frame_bbox\":");
@@ -953,7 +953,7 @@ impl DeskState {
                 "{{\"id\":{i},\"kind\":\"{}\",\"role\":\"{}\",\"name\":",
                 el.kind, el.role
             );
-            crate::json::push_quoted(&mut text, &el.name);
+            crate::desk::json::push_quoted(&mut text, &el.name);
             text.push_str(",\"bbox\":");
             push_rect_json(&mut text, el.rect);
             text.push_str(",\"center\":");
@@ -965,11 +965,11 @@ impl DeskState {
             );
             if let Some(ref val) = el.value {
                 text.push_str(",\"value\":");
-                crate::json::push_quoted(&mut text, val);
+                crate::desk::json::push_quoted(&mut text, val);
             }
             if let Some(ref app_id) = el.app_id {
                 text.push_str(",\"app_id\":");
-                crate::json::push_quoted(&mut text, app_id);
+                crate::desk::json::push_quoted(&mut text, app_id);
             }
             if let Some(wid) = el.window_id {
                 let _ = write!(text, ",\"window_id\":{wid}");
@@ -982,7 +982,7 @@ impl DeskState {
             }
             if let Some(ref cats) = el.categories {
                 text.push_str(",\"categories\":");
-                crate::json::push_quoted(&mut text, cats);
+                crate::desk::json::push_quoted(&mut text, cats);
             }
             text.push_str(",\"states\":[\"VISIBLE\"");
             if el.in_viewport && !occluded {
@@ -2259,7 +2259,7 @@ smithay::reexports::wayland_server::delegate_dispatch!(
 );
 smithay::reexports::wayland_server::delegate_dispatch!(
     DeskState: [
-        smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1: crate::wlr::ForeignToplevelHandleData
+        smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1: crate::desk::wlr::ForeignToplevelHandleData
     ] => ForeignToplevelManagerState
 );
 
@@ -2275,7 +2275,7 @@ smithay::reexports::wayland_server::delegate_dispatch!(
 );
 smithay::reexports::wayland_server::delegate_dispatch!(
     DeskState: [
-        smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1: crate::wlr::ScreencopyFrameData
+        smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1: crate::desk::wlr::ScreencopyFrameData
     ] => ScreencopyState
 );
 
@@ -2291,7 +2291,7 @@ smithay::reexports::wayland_server::delegate_dispatch!(
 );
 smithay::reexports::wayland_server::delegate_dispatch!(
     DeskState: [
-        smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::server::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1: crate::wlr::VirtualPointerData
+        smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::server::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1: crate::desk::wlr::VirtualPointerData
     ] => VirtualPointerState
 );
 
@@ -2307,7 +2307,7 @@ smithay::reexports::wayland_server::delegate_dispatch!(
 );
 smithay::reexports::wayland_server::delegate_dispatch!(
     DeskState: [
-        smithay::reexports::wayland_protocols_misc::zwp_virtual_keyboard_v1::server::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1: crate::wlr::VirtualKeyboardData
+        smithay::reexports::wayland_protocols_misc::zwp_virtual_keyboard_v1::server::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1: crate::desk::wlr::VirtualKeyboardData
     ] => VirtualKeyboardState
 );
 

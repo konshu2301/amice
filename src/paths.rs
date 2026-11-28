@@ -1,3 +1,4 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// Return the amice project root directory.
@@ -13,21 +14,15 @@ pub fn project_root() -> PathBuf {
         if let Some(parent) = exe.parent() {
             if parent.file_name().is_some_and(|n| n == "bin") {
                 if let Some(root) = parent.parent() {
-                    if root.join("assets").is_dir() || root.join("native").join("Cargo.toml").exists() {
+                    if root.join("assets").is_dir() {
                         return root.to_path_buf();
                     }
                 }
             }
-            // native/target/release/amice -> project root
-            if let Some(target_dir) = parent.parent() {
-                if let Some(native_dir) = target_dir.parent() {
-                    if native_dir.file_name().is_some_and(|n| n == "native") {
-                        if let Some(root) = native_dir.parent() {
-                            if root.join("assets").is_dir() || root.join("native").join("Cargo.toml").exists() {
-                                return root.to_path_buf();
-                            }
-                        }
-                    }
+            // target/release/amice -> project root
+            if let Some(root) = parent.parent().and_then(|target| target.parent()) {
+                if root.join("assets").is_dir() {
+                    return root.to_path_buf();
                 }
             }
         }
@@ -55,13 +50,14 @@ pub fn cursors_dir() -> PathBuf {
     storage_dir().join("cursors")
 }
 
-/// Resolve the bundled or PATH `amice-desk` compositor binary.
-pub fn desk_binary_path() -> Option<PathBuf> {
-    let local = project_root().join("bin").join("amice-desk");
-    if local.is_file() {
-        return Some(local);
+/// The `amice` program to start helpers with. The installed copy is preferred, as
+/// `current_exe` stops being runnable once the file is replaced during an upgrade.
+pub fn amice_binary() -> PathBuf {
+    let installed = project_root().join("bin").join("amice");
+    if installed.is_file() {
+        return installed;
     }
-    find_in_path("amice-desk")
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("amice"))
 }
 
 /// Return the Xcursor theme directory exported to launched apps (`XCURSOR_THEME=amice`),
@@ -126,16 +122,11 @@ pub fn find_in_path(cmd: &str) -> Option<PathBuf> {
     if cmd.is_empty() {
         return None;
     }
-    let p = Path::new(cmd);
+    let runnable = |p: &Path| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
     if cmd.contains('/') {
-        return p.is_file().then(|| p.to_path_buf());
+        let p = Path::new(cmd);
+        return runnable(p).then(|| p.to_path_buf());
     }
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(cmd);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+    std::env::split_paths(&path_var).map(|dir| dir.join(cmd)).find(|cand| runnable(cand))
 }

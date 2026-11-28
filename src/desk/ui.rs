@@ -21,7 +21,7 @@ use smithay::utils::{Logical, Point, Rectangle, Size, Transform};
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform as SkiaTransform};
 use ttf_parser::{Face, OutlineBuilder};
 
-use crate::apps::{
+use crate::desk::apps::{
     decode_raster_rgba, liquid_glass_frame_path, load_pointer_svg, render_svg_at_size,
     resize_rgba_triangle, rounded_rect_path, search_apps, CATEGORIES, DesktopApp, DockPinEntry,
     HostSync, IconCache,

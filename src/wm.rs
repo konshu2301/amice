@@ -139,7 +139,7 @@ pub async fn list_windows_async(wayland_socket: Option<&str>) -> Value {
         .map(ToString::to_string)
         .or_else(|| st.get("socket").and_then(Value::as_str).map(ToString::to_string));
 
-    let Some(dstate) = crate::desk::state(sock.as_deref()) else {
+    let Some(dstate) = crate::client::state(sock.as_deref()) else {
         return json!({
             "ok": false,
             "running": true,
@@ -294,7 +294,7 @@ pub async fn window_action_async(
         });
 
     if act == "minimize_all" || act == "minimize-all" {
-        let ctl_res = crate::desk::ctl_window("minimize_all", None, None, sock.as_deref());
+        let ctl_res = crate::client::ctl_window("minimize_all", None, None, sock.as_deref());
         let updated = list_windows_async(sock.as_deref()).await;
         return match ctl_res {
             Ok(v) => json!({
@@ -346,7 +346,7 @@ pub async fn window_action_async(
     };
 
     let tid = target.get("id").and_then(Value::as_i64).unwrap_or(0);
-    let ctl_res = crate::desk::ctl_window(resolved_act, Some(tid), None, sock.as_deref());
+    let ctl_res = crate::client::ctl_window(resolved_act, Some(tid), None, sock.as_deref());
     let updated = list_windows_async(sock.as_deref()).await;
     let updated_list = updated
         .get("windows")

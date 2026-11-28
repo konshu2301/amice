@@ -552,7 +552,7 @@ pub fn search_applications(
     limit: usize,
     force_refresh: bool,
 ) -> Vec<DesktopEntry> {
-    let val = crate::desk::apps_query(query, category, limit, force_refresh);
+    let val = crate::client::apps_query(query, category, limit, force_refresh);
     val.get("applications")
         .cloned()
         .and_then(|arr| serde_json::from_value::<Vec<DesktopEntry>>(arr).ok())

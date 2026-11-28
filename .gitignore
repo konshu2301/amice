@@ -3,10 +3,8 @@ __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
-native/target/
-desk/target/
+target/
 bin/amice
-bin/amice-desk
 
 # Agent runtime sessions and persistent storage (ignored from git for privacy & security)
 storage/

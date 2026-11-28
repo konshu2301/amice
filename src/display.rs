@@ -17,7 +17,7 @@ use crate::launcher::{
     now_epoch_secs, prepare_command, resolve_host_dbus_address,
 };
 use crate::paths::{
-    desk_binary_path, ensure_storage_dirs, find_in_path, get_version, keyrings_dir, logs_dir,
+    amice_binary, ensure_storage_dirs, find_in_path, get_version, keyrings_dir, logs_dir,
     project_root, resolve_utf8_lang, runtime_dir, state_file, storage_dir,
 };
 use crate::wm::list_windows;
@@ -352,7 +352,7 @@ pub fn display_status_with_windows() -> Value {
                 .get("socket")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
-            if let Some(dstate) = crate::desk::state(sock.as_deref()) {
+            if let Some(dstate) = crate::client::state(sock.as_deref()) {
                 if let Some(ac) = dstate.get("agent_control") {
                     obj.insert("agent_control".to_string(), ac.clone());
                 }
@@ -483,13 +483,6 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>) -> Value {
 
     let hw = host_wayland();
     let comp_name = "amice-desk";
-    let Some(desk_bin) = desk_binary_path() else {
-        terminate_pid(a11y_pid);
-        terminate_pg(notify_pid);
-        terminate_pg(keyring_pid);
-        terminate_pid(Some(bus_pid));
-        return json!({"ok": false, "error": "amice-desk binary not found (build desk/ first)"});
-    };
     let mut comp_env: HashMap<String, String> = std::env::vars().collect();
     comp_env.extend(prepared.env.clone());
     comp_env.insert("WAYLAND_DISPLAY".to_string(), hw.clone());
@@ -504,7 +497,7 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>) -> Value {
         project_root().to_string_lossy().to_string(),
     );
 
-    let mut comp_cmd = vec![desk_bin.to_string_lossy().to_string()];
+    let mut comp_cmd = vec![amice_binary().to_string_lossy().to_string(), "desk".to_string()];
     if !is_builtin_shell {
         comp_cmd.push("-s".to_string());
         comp_cmd.push(shell_join(&prepared.argv));

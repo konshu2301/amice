@@ -74,7 +74,7 @@ fn parse_size_str(s: &str) -> Option<(i32, i32)> {
     }
 }
 
-fn parse_args() -> Result<CliArgs, i32> {
+fn parse_args(args_vec: Vec<String>) -> Result<CliArgs, i32> {
     let mut socket = std::env::var("AMICE_DESK_SOCKET").ok().filter(|s| !s.is_empty());
     let mut startup_cmd = None;
     let (mut width, mut height) = std::env::var("AMICE_DESK_SIZE")
@@ -87,7 +87,6 @@ fn parse_args() -> Result<CliArgs, i32> {
         .unwrap_or(28)
         .clamp(0, 64);
 
-    let args_vec: Vec<String> = std::env::args().skip(1).collect();
     if args_vec.iter().any(|a| a == "--apps") {
         let mut query = String::new();
         let mut category = String::new();
@@ -130,9 +129,9 @@ fn parse_args() -> Result<CliArgs, i32> {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "amice-desk — pure-Rust nested Wayland compositor & desktop\n\n\
-                     USAGE:\n  amice-desk [--socket wayland-N] [--size WxH] [--corner-radius R] [-s <cmd>]\n  \
-                     amice-desk --apps [--query Q] [--category C] [--limit N]"
+                    "amice desk — nested Wayland compositor & desktop\n\n\
+                     USAGE:\n  amice desk [--socket wayland-N] [--size WxH] [--corner-radius R] [-s <cmd>]\n  \
+                     amice desk --apps [--query Q] [--category C] [--limit N]"
                 );
                 return Err(0);
             }
@@ -690,10 +689,11 @@ impl HostInputGate {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// `amice desk ...`: must run before any thread is started (see `prefer_mesa_driver`).
+pub fn run(argv: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     limit_allocator_retention();
     prefer_mesa_driver();
-    let args = match parse_args() {
+    let args = match parse_args(argv) {
         Ok(a) => a,
         Err(code) => std::process::exit(code),
     };

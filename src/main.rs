@@ -1,6 +1,7 @@
 mod atspi_client;
 mod cdp;
 mod colors;
+mod client;
 mod desk;
 mod display;
 mod inspector;
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use crate::desk::capture_png_file;
+use crate::client::capture_png_file;
 use crate::display::{display_status_with_windows, run_notify_daemon, start, stop};
 use crate::inspector::UnifiedInspector;
 use crate::launcher::search_applications;
@@ -86,8 +87,7 @@ fn install_connector_and_config() -> Result<Value, String> {
     }))
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     // Inherit defaults so WAYLAND_DISPLAY / XDG_RUNTIME_DIR exist if spawned from minimal env
     if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
         let uid = nix::unistd::getuid();
@@ -98,6 +98,23 @@ async fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "desk") {
+        if let Err(e) = desk::run(args[2..].to_vec()) {
+            eprintln!("amice desk error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime.block_on(run_command(args)),
+        Err(e) => {
+            eprintln!("amice: cannot start async runtime: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn run_command(args: Vec<String>) {
     let sub = args.get(1).map(String::as_str).unwrap_or("mcp");
 
     match sub {
@@ -160,7 +177,7 @@ async fn main() {
         }
         "control" => {
             let action = args.get(2).map(String::as_str).unwrap_or("status");
-            let res = crate::desk::ctl_agent_control(action);
+            let res = crate::client::ctl_agent_control(action);
             println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
             if res.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
                 std::process::exit(1);
@@ -214,7 +231,7 @@ async fn main() {
             println!("amice {} (rust {})", get_version(), env!("CARGO_PKG_VERSION"));
         }
         other => {
-            eprintln!("Unknown subcommand '{other}'. Usage: amice [mcp|notify|toplevel|status|control|start|stop|windows|search|elements|screenshot|install|version]");
+            eprintln!("Unknown subcommand '{other}'. Usage: amice [mcp|desk|notify|toplevel|status|control|start|stop|windows|search|elements|screenshot|install|version]");
             std::process::exit(1);
         }
     }

@@ -1,7 +1,7 @@
 //! Lightweight non-blocking JSON-over-Unix-socket control plane for `amice-desk`.
 //! Listens on `$XDG_RUNTIME_DIR/amice/ctl-<socket>.sock` and executes direct
 //! compositor actions (`state`, `move`, `click`, `scroll`, `text`, `key`, `window`,
-//! `shell`, `launch`, `screenshot`) using `crate::json` and `DeskState` directly.
+//! `shell`, `launch`, `screenshot`) using `crate::desk::json` and `DeskState` directly.
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
@@ -14,11 +14,11 @@ use std::time::{Duration, Instant};
 use smithay::backend::input::{AxisSource, ButtonState, KeyState};
 use smithay::utils::Point;
 
-use crate::apps::{
+use crate::desk::apps::{
     launch_app, load_installed_applications, push_apps_json, search_apps, CATEGORIES,
 };
-use crate::json::{self, JsonVal};
-use crate::state::DeskState;
+use crate::desk::json::{self, JsonVal};
+use crate::desk::state::DeskState;
 
 pub struct PendingScreenshot {
     pub stream: UnixStream,

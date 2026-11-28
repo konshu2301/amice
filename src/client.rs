@@ -327,8 +327,61 @@ fn glide_to(x: i32, y: i32, socket: Option<&str>) -> Result<(i32, i32), String> 
     Ok((tx, ty))
 }
 
-pub fn pointer_move(x: i32, y: i32, socket: Option<&str>) -> Result<(), String> {
-    glide_to(x, y, socket).map(|_| ())
+fn parse_button_name(button: &str) -> Result<&'static str, String> {
+    match button.trim().to_ascii_lowercase().as_str() {
+        "" | "left" => Ok("left"),
+        "right" => Ok("right"),
+        "middle" => Ok("middle"),
+        other => Err(format!("Unsupported button '{other}'")),
+    }
+}
+
+fn drag_segment(x1: i32, y1: i32, x2: i32, y2: i32, steps: usize, socket: Option<&str>) -> Result<(), String> {
+    let n = steps.clamp(2, 60);
+    for i in 1..=n {
+        let t = i as f64 / n as f64;
+        let px = (x1 as f64 + (x2 - x1) as f64 * t).round() as i32;
+        let py = (y1 as f64 + (y2 - y1) as f64 * t).round() as i32;
+        ctl_send_ok(socket, &json!({"op": "move", "x": px, "y": py}), 250)?;
+        if i < n {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+
+pub fn pointer_move_with(x: i32, y: i32, glide: bool, socket: Option<&str>) -> Result<(), String> {
+    if glide {
+        glide_to(x, y, socket).map(|_| ())
+    } else {
+        ctl_send_ok(socket, &json!({"op": "move", "x": x.max(0), "y": y.max(0)}), 250).map(|_| ())
+    }
+}
+
+pub fn pointer_click_with(
+    button: &str,
+    x: Option<i32>,
+    y: Option<i32>,
+    glide: bool,
+    socket: Option<&str>,
+) -> Result<(), String> {
+    let btn = parse_button_name(button)?;
+    let mut req = serde_json::Map::new();
+    req.insert("op".to_string(), json!("click"));
+    req.insert("button".to_string(), json!(btn));
+    if let (Some(cx), Some(cy)) = (x, y) {
+        if glide {
+            let (tx, ty) = glide_to(cx, cy, socket)?;
+            let settle = if smooth_pointer_enabled() { 70 } else { 45 };
+            std::thread::sleep(Duration::from_millis(settle));
+            req.insert("x".to_string(), json!(tx));
+            req.insert("y".to_string(), json!(ty));
+        } else {
+            req.insert("x".to_string(), json!(cx.max(0)));
+            req.insert("y".to_string(), json!(cy.max(0)));
+        }
+    }
+    ctl_send_ok(socket, &Value::Object(req), 300).map(|_| ())
 }
 
 pub fn pointer_click(
@@ -337,23 +390,84 @@ pub fn pointer_click(
     y: Option<i32>,
     socket: Option<&str>,
 ) -> Result<(), String> {
-    let btn = match button.trim().to_ascii_lowercase().as_str() {
-        "" | "left" => "left",
-        "right" => "right",
-        "middle" => "middle",
-        other => return Err(format!("Unsupported button '{other}'")),
-    };
+    pointer_click_with(button, x, y, true, socket)
+}
+
+pub fn pointer_button(
+    button: &str,
+    pressed: bool,
+    x: Option<i32>,
+    y: Option<i32>,
+    glide: bool,
+    socket: Option<&str>,
+) -> Result<(), String> {
+    let btn = parse_button_name(button)?;
+    if let (Some(cx), Some(cy)) = (x, y) {
+        pointer_move_with(cx, cy, glide, socket)?;
+        if glide {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     let mut req = serde_json::Map::new();
-    req.insert("op".to_string(), json!("click"));
+    req.insert(
+        "op".to_string(),
+        json!(if pressed { "button_down" } else { "button_up" }),
+    );
     req.insert("button".to_string(), json!(btn));
     if let (Some(cx), Some(cy)) = (x, y) {
-        let (tx, ty) = glide_to(cx, cy, socket)?;
-        let settle = if smooth_pointer_enabled() { 70 } else { 45 };
-        std::thread::sleep(Duration::from_millis(settle));
-        req.insert("x".to_string(), json!(tx));
-        req.insert("y".to_string(), json!(ty));
+        req.insert("x".to_string(), json!(cx.max(0)));
+        req.insert("y".to_string(), json!(cy.max(0)));
     }
     ctl_send_ok(socket, &Value::Object(req), 300).map(|_| ())
+}
+
+/// Press `button` at `(x1, y1)`, drag smoothly across intermediate points, and release at `(x2, y2)`.
+pub fn pointer_drag(
+    button: &str,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    steps: usize,
+    glide: bool,
+    socket: Option<&str>,
+) -> Result<(), String> {
+    pointer_stroke(button, &[[x1, y1], [x2, y2]], false, steps, glide, socket)
+}
+
+/// Drag `button` continuously across a polyline of `[x, y]` vertices (optionally closing back to `points[0]`).
+pub fn pointer_stroke(
+    button: &str,
+    points: &[[i32; 2]],
+    close: bool,
+    steps_per_seg: usize,
+    glide: bool,
+    socket: Option<&str>,
+) -> Result<(), String> {
+    if points.len() < 2 {
+        return Err("stroke requires at least 2 points".to_string());
+    }
+    let btn = parse_button_name(button)?;
+    let [sx, sy] = points[0];
+    pointer_button(btn, true, Some(sx), Some(sy), glide, socket)?;
+    std::thread::sleep(Duration::from_millis(24));
+
+    let seg_res = (|| -> Result<(), String> {
+        for pair in points.windows(2) {
+            drag_segment(pair[0][0], pair[0][1], pair[1][0], pair[1][1], steps_per_seg, socket)?;
+        }
+        if close {
+            let last = points[points.len() - 1];
+            drag_segment(last[0], last[1], sx, sy, steps_per_seg, socket)?;
+        }
+        Ok(())
+    })();
+
+    std::thread::sleep(Duration::from_millis(16));
+    let end = if close { [sx, sy] } else { points[points.len() - 1] };
+    // Always release button even if an intermediate motion step errored.
+    let up_res = pointer_button(btn, false, Some(end[0]), Some(end[1]), false, socket);
+    seg_res.and(up_res)
 }
 
 pub fn pointer_double_click(x: Option<i32>, y: Option<i32>, socket: Option<&str>) -> Result<(), String> {
@@ -374,27 +488,48 @@ pub fn keyboard_key_combo(combo: &str, socket: Option<&str>) -> Result<(), Strin
     ctl_send_ok(socket, &json!({"op": "key", "combo": combo}), 300).map(|_| ())
 }
 
-pub fn capture_png_file(path: &Path, socket: Option<&str>) -> Result<u64, String> {
+pub fn capture_png_file_opts(
+    path: &Path,
+    crop: Option<[i32; 4]>,
+    max_width: Option<u32>,
+    socket: Option<&str>,
+) -> Result<Value, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
     }
     let with_cursor = !std::env::var("AMICE_SCREENSHOT_CURSOR")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-    let reply = ctl_send_ok(
-        socket,
-        &json!({
-            "op": "screenshot",
-            "path": path.to_string_lossy().to_string(),
-            "cursor": with_cursor,
-        }),
-        3000,
-    )?;
-    if let Some(bytes) = reply.get("bytes").and_then(Value::as_u64) {
-        return Ok(bytes);
+    let mut req = json!({
+        "op": "screenshot",
+        "path": path.to_string_lossy().to_string(),
+        "cursor": with_cursor,
+    });
+    if let Some(c) = crop {
+        req["crop"] = json!(c);
     }
-    fs::metadata(path)
-        .map(|m| m.len())
-        .map_err(|e| format!("stat failed: {e}"))
+    if let Some(mw) = max_width.filter(|&w| w > 0) {
+        req["max_width"] = json!(mw);
+    }
+    let reply = ctl_send_ok(socket, &req, 3000)?;
+    let bytes = reply
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .or_else(|| fs::metadata(path).ok().map(|m| m.len()))
+        .ok_or_else(|| "screenshot missing output file".to_string())?;
+    Ok(json!({
+        "ok": true,
+        "path": path.to_string_lossy().to_string(),
+        "size": bytes,
+        "width": reply.get("width").cloned().unwrap_or(Value::Null),
+        "height": reply.get("height").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+pub fn capture_png_file(path: &Path, socket: Option<&str>) -> Result<u64, String> {
+    let v = capture_png_file_opts(path, None, None, socket)?;
+    v.get("size")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing size".to_string())
 }
 
 pub fn capture_screen_rgb(socket: Option<&str>) -> Result<RgbFrame, String> {

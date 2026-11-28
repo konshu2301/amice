@@ -4,8 +4,9 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::atspi_client::{
-    dump_ui_tree as atspi_dump_ui_tree, dump_ui_tree_capped as atspi_dump_ui_tree_capped,
-    find_elements as atspi_find_elements,
+    application_pid, dump_ui_tree as atspi_dump_ui_tree,
+    dump_ui_tree_capped as atspi_dump_ui_tree_capped, find_elements as atspi_find_elements,
+    pids_related,
 };
 use crate::cdp::CdpClient;
 use crate::colors::annotate_elements_and_layout;
@@ -15,6 +16,61 @@ use crate::wm::{find_window, list_windows_async};
 /// The `origin` of a resolved window context (`[0, 0]` when absent).
 fn origin_of(ctx: &Value) -> [i32; 2] {
     [0, 1].map(|i| ctx["origin"][i].as_i64().unwrap_or(0) as i32)
+}
+
+/// Where the page's top-left corner is on screen, from the window box and the page's own
+/// size: the side borders are equal, the bottom border is a little thicker than the side
+/// ones (zero when maximized), and the browser toolbar takes up the rest of the height.
+fn page_origin(win: &Value, m: [f64; 3]) -> [f64; 2] {
+    let [dpr, iw, ih] = m;
+    let Some(b) = win.get("bbox").and_then(Value::as_array).filter(|b| b.len() == 4) else {
+        return [0.0, 0.0];
+    };
+    let [x, y, w, h] = [0, 1, 2, 3].map(|i| b[i].as_f64().unwrap_or(0.0));
+    let left = ((w - iw * dpr) / 2.0).max(0.0);
+    let bottom = if left > 1.0 { left + 3.0 } else { 0.0 };
+    let top = (h - ih * dpr - bottom).max(0.0);
+    [x + left, y + top]
+}
+
+/// Turn page (CSS px) boxes into desktop pixels.
+fn css_to_screen(items: &mut [Value], dpr: f64, origin: [f64; 2]) {
+    let px = |v: &Value, o: f64| v.as_f64().map(|n| json!((o + n * dpr).round() as i64));
+    for item in items.iter_mut() {
+        let Some(obj) = item.as_object_mut() else { continue };
+        if let Some(b) = obj.get_mut("bbox").and_then(Value::as_array_mut).filter(|b| b.len() == 4) {
+            let new = [px(&b[0], origin[0]), px(&b[1], origin[1]), px(&b[2], 0.0), px(&b[3], 0.0)];
+            for (slot, v) in b.iter_mut().zip(new) {
+                if let Some(v) = v {
+                    *slot = v;
+                }
+            }
+        }
+        if let Some(c) = obj.get_mut("center").and_then(Value::as_array_mut).filter(|c| c.len() == 2) {
+            let new = [px(&c[0], origin[0]), px(&c[1], origin[1])];
+            for (slot, v) in c.iter_mut().zip(new) {
+                if let Some(v) = v {
+                    *slot = v;
+                }
+            }
+        }
+    }
+}
+
+/// Where accessibility coordinate (0, 0) of a window is on screen.
+fn window_origin(w: &Value, geometry_based: bool) -> [i32; 2] {
+    let pick = |key: &str| {
+        w.get(key)
+            .and_then(Value::as_array)
+            .filter(|a| a.len() >= 2)
+            .map(|a| [0, 1].map(|i| a[i].as_i64().unwrap_or(0) as i32))
+    };
+    let surface = if geometry_based { None } else { pick("surface_origin") };
+    surface.or_else(|| pick("bbox")).unwrap_or([0, 0])
+}
+
+fn pid_of(w: &Value) -> Option<u32> {
+    w.get("pid").and_then(Value::as_u64).map(|p| p as u32)
 }
 
 pub struct UnifiedInspector {
@@ -64,7 +120,7 @@ impl UnifiedInspector {
             .unwrap_or_default();
         let active_win = snap.get("active_window").cloned().unwrap_or(Value::Null);
 
-        let (target_win, eff_app) = if let Some(app) = app_name.filter(|s| !s.is_empty()) {
+        let (mut target_win, eff_app) = if let Some(app) = app_name.filter(|s| !s.is_empty()) {
             let tw = find_window(None, None, Some(app), &win_list).unwrap_or(Value::Null);
             (tw, Some(app.to_string()))
         } else {
@@ -77,22 +133,32 @@ impl UnifiedInspector {
             (tw, Some(eff))
         };
 
+        // The window name did not match: find the accessibility app by name, then its window by pid.
+        if target_win.is_null() {
+            if let Some(app) = app_name.filter(|s| !s.is_empty()) {
+                if let Some(p) = application_pid(app, None).await {
+                    target_win = win_list
+                        .iter()
+                        .find(|w| pid_of(w) == Some(p))
+                        .or_else(|| win_list.iter().find(|w| pid_of(w).is_some_and(|q| pids_related(p, q))))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                }
+            }
+        }
+
         let mut origin = [0i32, 0i32];
         let is_min = target_win
             .get("minimized")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if !target_win.is_null() && !is_min {
-            if let Some(bbox) = target_win.get("bbox").and_then(Value::as_array) {
-                if bbox.len() == 4 {
-                    origin[0] = bbox[0].as_i64().unwrap_or(0) as i32;
-                    origin[1] = bbox[1].as_i64().unwrap_or(0) as i32;
-                }
-            }
+            origin = window_origin(&target_win, false);
         }
 
         json!({
             "window": target_win,
+            "windows": win_list,
             "active_window": active_win,
             "effective_app": eff_app,
             "origin": origin,
@@ -183,6 +249,35 @@ impl UnifiedInspector {
         }
     }
 
+    /// Offset accessibility elements, each by the origin of the window it belongs to.
+    fn shift_per_window(items: &mut [Value], default_win: &Value, wins: &[Value], pid: Option<u32>) {
+        for item in items.iter_mut() {
+            let (name, geometry_based) = match item.as_object_mut() {
+                Some(o) => (
+                    o.remove("window").and_then(|v| v.as_str().map(ToString::to_string)).unwrap_or_default(),
+                    o.remove("geometry_based").and_then(|v| v.as_bool()).unwrap_or(false),
+                ),
+                None => continue,
+            };
+            let own = (!name.is_empty())
+                .then(|| {
+                    wins.iter().find(|w| {
+                        w.get("title").and_then(Value::as_str) == Some(name.as_str())
+                            && match (pid, pid_of(w)) {
+                                (Some(a), Some(b)) => pids_related(a, b),
+                                _ => true,
+                            }
+                    })
+                })
+                .flatten();
+            let origin = match own.or((!default_win.is_null()).then_some(default_win)) {
+                Some(w) => window_origin(w, geometry_based),
+                None => [0, 0],
+            };
+            Self::shift_elements(std::slice::from_mut(item), origin);
+        }
+    }
+
     pub async fn inspect_with_context(
         &self,
         app_name: Option<&str>,
@@ -205,7 +300,8 @@ impl UnifiedInspector {
             .get("effective_app")
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        let origin = origin_of(&ctx);
+        let wins: Vec<Value> = ctx["windows"].as_array().cloned().unwrap_or_default();
+        let win_pid = pid_of(&win);
 
         if win.get("minimized").and_then(Value::as_bool) == Some(true) {
             let title = win
@@ -232,9 +328,11 @@ impl UnifiedInspector {
         let mut items: Vec<Value> = Vec::new();
         let mut cdp_layout: Option<Value> = None;
         let mut used_cdp_ok = false;
+        let mut cdp_client: Option<CdpClient> = None;
 
         if let Some(port) = cdp_port {
             let client = self.ensure_cdp_for_port(port).await;
+            cdp_client = Some(client.clone());
             if include_colors {
                 if let Ok((els, layout)) = client
                     .find_elements_with_colors(query.unwrap_or(""), role)
@@ -257,11 +355,11 @@ impl UnifiedInspector {
 
         if !used_cdp_ok {
             items = if let Some(q) = query.filter(|s| !s.is_empty()) {
-                atspi_find_elements(q, role, eff_ref, None).await
+                atspi_find_elements(q, role, eff_ref, win_pid, None).await
             } else if cdp_port.is_some() {
-                atspi_dump_ui_tree_capped(eff_ref, interactive_only, 12, 80, None).await
+                atspi_dump_ui_tree_capped(eff_ref, win_pid, interactive_only, 12, 80, None).await
             } else {
-                atspi_dump_ui_tree(eff_ref, interactive_only, 50, None).await
+                atspi_dump_ui_tree(eff_ref, win_pid, interactive_only, 50, None).await
             };
         }
 
@@ -269,7 +367,16 @@ impl UnifiedInspector {
             items.retain(|it| it.get("in_viewport").and_then(Value::as_bool).unwrap_or(true));
         }
 
-        Self::shift_elements(&mut items, origin);
+        match cdp_client.filter(|_| used_cdp_ok) {
+            Some(client) => match client.viewport_metrics().await {
+                Some(m) => {
+                    let o = if win.is_null() { [0.0, 0.0] } else { page_origin(&win, m) };
+                    css_to_screen(&mut items, m[0], o);
+                }
+                None => Self::shift_per_window(&mut items, &win, &wins, win_pid),
+            },
+            None => Self::shift_per_window(&mut items, &win, &wins, win_pid),
+        }
         if !win.is_null() {
             crate::client::append_ssd_controls(&win, &mut items, query, role);
         }
@@ -316,8 +423,16 @@ impl UnifiedInspector {
         let id = element.get("id").and_then(Value::as_i64)?;
         let new_center = client.scroll_into_view(id).await?;
         let ctx = self.resolve_window_context(app_name).await;
-        let origin = origin_of(&ctx);
-        let shifted = [new_center[0] + origin[0], new_center[1] + origin[1]];
+        let shifted = match client.viewport_metrics().await {
+            Some(m) => {
+                let o = page_origin(&ctx["window"], m);
+                [0, 1].map(|i| (o[i] + new_center[i] as f64 * m[0]).round() as i32)
+            }
+            None => {
+                let origin = origin_of(&ctx);
+                [new_center[0] + origin[0], new_center[1] + origin[1]]
+            }
+        };
         if let Some(obj) = element.as_object_mut() {
             obj.insert("center".to_string(), json!(shifted));
             obj.insert("in_viewport".to_string(), json!(true));

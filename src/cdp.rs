@@ -581,6 +581,19 @@ impl CdpClient {
             .unwrap_or(Value::Null))
     }
 
+    /// `[devicePixelRatio, innerWidth, innerHeight]` of the active page (CSS px units).
+    pub async fn viewport_metrics(&self) -> Option<[f64; 3]> {
+        let val = self
+            .evaluate("[window.devicePixelRatio, window.innerWidth, window.innerHeight]", None)
+            .await
+            .ok()?;
+        let a = val.as_array()?;
+        if a.len() != 3 {
+            return None;
+        }
+        Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?])
+    }
+
     pub async fn scroll_into_view(&self, element_id: i64) -> Option<[i32; 2]> {
         let script = format!(
             "(() => {{

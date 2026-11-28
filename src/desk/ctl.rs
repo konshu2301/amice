@@ -25,6 +25,8 @@ pub struct PendingScreenshot {
     pub path: PathBuf,
     pub include_cursor: bool,
     pub raw_rgb: bool,
+    pub crop: Option<[i32; 4]>,
+    pub max_width: Option<u32>,
 }
 
 pub struct CtlServer {
@@ -129,12 +131,18 @@ impl CtlServer {
                 };
                 let include_cursor = val["cursor"].as_bool().unwrap_or(true);
                 let raw_rgb = text_of(&val, "format").eq_ignore_ascii_case("rgb");
+                let crop = (!raw_rgb).then(|| parse_crop(&val)).flatten();
+                let max_width = (!raw_rgb)
+                    .then(|| val["max_width"].as_u64().filter(|&w| w > 0).map(|w| w as u32))
+                    .flatten();
                 state.needs_redraw = true;
                 self.pending_screenshots.push(PendingScreenshot {
                     stream,
                     path,
                     include_cursor: if raw_rgb { false } else { include_cursor },
                     raw_rgb,
+                    crop,
+                    max_width,
                 });
             }
             _ => {
@@ -157,7 +165,7 @@ impl CtlServer {
         let mut now = self.now_msec();
         if matches!(
             op,
-            "move" | "click" | "scroll" | "text" | "key" | "window" | "shell" | "launch"
+            "move" | "click" | "button_down" | "down" | "button_up" | "up" | "scroll" | "text" | "key" | "window" | "shell" | "launch"
         ) {
             state.engage_agent_control();
         }
@@ -170,18 +178,11 @@ impl CtlServer {
                 json!({"ok": true, "pointer": [x.round() as i64, y.round() as i64]}).to_string()
             }
             "click" => {
-                if let (Some(x), Some(y)) = (
-                    val["x"].as_f64(),
-                    val["y"].as_f64(),
-                ) {
+                if let (Some(x), Some(y)) = (val["x"].as_f64(), val["y"].as_f64()) {
                     state.handle_pointer_motion_abs(Point::from((x, y)), now);
                     now = now.wrapping_add(1);
                 }
-                let btn = match text_of(val, "button") {
-                    "right" => 0x111,
-                    "middle" => 0x112,
-                    _ => 0x110,
-                };
+                let btn = parse_button_code(text_of(val, "button"));
                 let count = int_of(val, "count").unwrap_or(1).clamp(1, 3);
                 for _ in 0..count {
                     state.handle_pointer_button(btn, ButtonState::Pressed, now);
@@ -194,6 +195,30 @@ impl CtlServer {
                 *last_draw = Instant::now();
                 let at = state.pointer_loc.to_i32_round::<i32>();
                 json!({"ok": true, "clicked": [at.x, at.y]}).to_string()
+            }
+            "button_down" | "down" | "button_up" | "up" => {
+                if let (Some(x), Some(y)) = (val["x"].as_f64(), val["y"].as_f64()) {
+                    state.handle_pointer_motion_abs(Point::from((x, y)), now);
+                    now = now.wrapping_add(1);
+                }
+                let btn = parse_button_code(text_of(val, "button"));
+                let pressed = matches!(op, "button_down" | "down");
+                let bstate = if pressed {
+                    ButtonState::Pressed
+                } else {
+                    ButtonState::Released
+                };
+                state.handle_pointer_button(btn, bstate, now);
+                state.sync_external_state();
+                state.publish_state();
+                *last_draw = Instant::now();
+                let at = state.pointer_loc.to_i32_round::<i32>();
+                json!({
+                    "ok": true,
+                    "state": if pressed { "down" } else { "up" },
+                    "at": [at.x, at.y],
+                })
+                .to_string()
             }
             "scroll" => {
                 let dx = val["dx"].as_f64().unwrap_or(0.0);
@@ -412,6 +437,79 @@ fn unpremul(c: u8, a: u8) -> u8 {
     }
 }
 
+fn parse_button_code(raw: &str) -> u32 {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "right" => 0x111,
+        "middle" => 0x112,
+        _ => 0x110,
+    }
+}
+
+fn parse_crop(val: &Value) -> Option<[i32; 4]> {
+    let arr = val["crop"].as_array()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    Some([
+        arr[0].as_i64()? as i32,
+        arr[1].as_i64()? as i32,
+        arr[2].as_i64()? as i32,
+        arr[3].as_i64()? as i32,
+    ])
+}
+
+/// Crop, unpremultiply, and optionally downscale an RGBA buffer for compact PNG output.
+fn prepare_png_rgba(
+    width: i32,
+    height: i32,
+    rgba: &[u8],
+    crop: Option<[i32; 4]>,
+    max_width: Option<u32>,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if width <= 0 || height <= 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
+        return Err("invalid framebuffer dimensions".to_string());
+    }
+    let (cx, cy, cw, ch) = match crop {
+        Some([x, y, w, h]) => {
+            let x0 = x.clamp(0, width - 1);
+            let y0 = y.clamp(0, height - 1);
+            let x1 = (x + w.max(1)).clamp(x0 + 1, width);
+            let y1 = (y + h.max(1)).clamp(y0 + 1, height);
+            (x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize)
+        }
+        None => (0usize, 0usize, width as usize, height as usize),
+    };
+
+    let src_stride = width as usize * 4;
+    let mut cropped = Vec::with_capacity(cw * ch * 4);
+    for row in cy..(cy + ch) {
+        let start = row * src_stride + cx * 4;
+        for px in rgba[start..start + cw * 4].chunks_exact(4) {
+            let a = px[3];
+            cropped.push(unpremul(px[0], a));
+            cropped.push(unpremul(px[1], a));
+            cropped.push(unpremul(px[2], a));
+            cropped.push(a);
+        }
+    }
+
+    let Some(mw) = max_width.filter(|&w| w > 0 && (w as usize) < cw) else {
+        return Ok((cw as u32, ch as u32, cropped));
+    };
+    let out_w = mw as usize;
+    let out_h = ((ch * out_w) / cw.max(1)).max(1);
+    let mut scaled = Vec::with_capacity(out_w * out_h * 4);
+    for oy in 0..out_h {
+        let sy = (oy * ch / out_h).min(ch - 1);
+        for ox in 0..out_w {
+            let sx = (ox * cw / out_w).min(cw - 1);
+            let idx = (sy * cw + sx) * 4;
+            scaled.extend_from_slice(&cropped[idx..idx + 4]);
+        }
+    }
+    Ok((out_w as u32, out_h as u32, scaled))
+}
+
 pub fn write_screenshot_reply(
     pending: PendingScreenshot,
     width: i32,
@@ -422,7 +520,7 @@ pub fn write_screenshot_reply(
     if let Some(parent) = pending.path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let write_res = (|| -> Result<usize, String> {
+    let write_res = (|| -> Result<(u32, u32, usize), String> {
         if pending.raw_rgb {
             use std::io::BufWriter;
             let file = File::create(&pending.path).map_err(|e| e.to_string())?;
@@ -438,30 +536,24 @@ pub fn write_screenshot_reply(
             }
             w.write_all(&rgb).map_err(|e| e.to_string())?;
             w.flush().map_err(|e| e.to_string())?;
-            return Ok(8 + rgb.len());
+            return Ok((width as u32, height as u32, 8 + rgb.len()));
         }
-        let mut unpremul_rgba = Vec::with_capacity(rgba.len());
-        for &px in rgba.as_chunks::<4>().0 {
-            let a = px[3];
-            unpremul_rgba.push(unpremul(px[0], a));
-            unpremul_rgba.push(unpremul(px[1], a));
-            unpremul_rgba.push(unpremul(px[2], a));
-            unpremul_rgba.push(a);
-        }
+        let (out_w, out_h, png_rgba) =
+            prepare_png_rgba(width, height, rgba, pending.crop, pending.max_width)?;
         let file = File::create(&pending.path).map_err(|e| e.to_string())?;
-        let mut enc = png::Encoder::new(file, width as u32, height as u32);
+        let mut enc = png::Encoder::new(file, out_w, out_h);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-        writer.write_image_data(&unpremul_rgba).map_err(|e| e.to_string())?;
+        writer.write_image_data(&png_rgba).map_err(|e| e.to_string())?;
         drop(writer);
         let sz = fs::metadata(&pending.path).map(|m| m.len() as usize).unwrap_or(0);
-        Ok(sz)
+        Ok((out_w, out_h, sz))
     })();
 
     let mut msg = match write_res {
-        Ok(sz) => json!({
-            "ok": true, "width": width, "height": height, "bytes": sz,
+        Ok((out_w, out_h, sz)) => json!({
+            "ok": true, "width": out_w, "height": out_h, "bytes": sz,
             "path": pending.path.to_string_lossy(),
         })
         .to_string(),
@@ -641,5 +733,20 @@ mod tests {
         assert_eq!(ascii_to_evdev('*'), Some((9, true)));
         assert_eq!(key_name_to_evdev("Return"), Some(28));
         assert_eq!(key_name_to_evdev("F4"), Some(62));
+    }
+
+    #[test]
+    fn crops_and_downscales_screenshot_rgba() {
+        // 4x4 RGBA buffer where pixel (2,1) has R=200, G=100, B=50, A=255
+        let mut rgba = vec![0u8; 4 * 4 * 4];
+        let idx = (1 * 4 + 2) * 4;
+        rgba[idx..idx + 4].copy_from_slice(&[200, 100, 50, 255]);
+        let (w, h, out) = prepare_png_rgba(4, 4, &rgba, Some([2, 1, 2, 2]), None).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(&out[0..4], &[200, 100, 50, 255]);
+
+        let (sw, sh, sout) = prepare_png_rgba(4, 4, &rgba, None, Some(2)).unwrap();
+        assert_eq!((sw, sh), (2, 2));
+        assert_eq!(sout.len(), 2 * 2 * 4);
     }
 }

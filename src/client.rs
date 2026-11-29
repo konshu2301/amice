@@ -516,13 +516,24 @@ pub fn capture_png_file_opts(
         .and_then(Value::as_u64)
         .or_else(|| fs::metadata(path).ok().map(|m| m.len()))
         .ok_or_else(|| "screenshot missing output file".to_string())?;
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "path": path.to_string_lossy().to_string(),
         "size": bytes,
         "width": reply.get("width").cloned().unwrap_or(Value::Null),
         "height": reply.get("height").cloned().unwrap_or(Value::Null),
-    }))
+    });
+    if let (Some(dw), Some(dh)) = (
+        reply.get("display_width").and_then(Value::as_i64),
+        reply.get("display_height").and_then(Value::as_i64),
+    ) {
+        out["display_width"] = json!(dw);
+        out["display_height"] = json!(dh);
+        out["coord_note"] = json!(format!(
+            "Click/drag coordinates use {dw}x{dh} display pixels, not the scaled/cropped PNG size."
+        ));
+    }
+    Ok(out)
 }
 
 pub fn capture_png_file(path: &Path, socket: Option<&str>) -> Result<u64, String> {

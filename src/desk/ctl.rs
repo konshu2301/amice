@@ -340,6 +340,7 @@ impl CtlServer {
                             state.ui.toggle_grid();
                         }
                         state.ui.search_text = text_of(val, "query").to_string();
+                        state.ui.search_all_selected = false;
                         state.ui.search_focused = true;
                         state.ui.scroll_y = 0.0;
                         state.ui.mark_grid_dirty();
@@ -552,11 +553,17 @@ pub fn write_screenshot_reply(
     })();
 
     let mut msg = match write_res {
-        Ok((out_w, out_h, sz)) => json!({
-            "ok": true, "width": out_w, "height": out_h, "bytes": sz,
-            "path": pending.path.to_string_lossy(),
-        })
-        .to_string(),
+        Ok((out_w, out_h, sz)) => {
+            let mut reply = json!({
+                "ok": true, "width": out_w, "height": out_h, "bytes": sz,
+                "path": pending.path.to_string_lossy(),
+            });
+            if out_w as i32 != width || out_h as i32 != height {
+                reply["display_width"] = json!(width);
+                reply["display_height"] = json!(height);
+            }
+            reply.to_string()
+        }
         Err(e) => err_json(&e),
     };
     msg.push('\n');

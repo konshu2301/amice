@@ -80,10 +80,17 @@ use crate::desk::ui::{
     DockWindowInfo, PointerAndHudRenderer, ShellUi, SsdRenderer, TitlebarHit, UiHit,
     WallpaperRenderer, SSD_BORDER, SSD_TITLEBAR_HEIGHT,
 };
-use crate::desk::wlr::{
-    ForeignToplevelManagerState, ScreencopyState, ToplevelSnapshot, VirtualKeyboardState,
-    VirtualPointerState,
-};
+/// Window state shared with the dock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToplevelSnapshot {
+    pub id: u64,
+    pub title: String,
+    pub app_id: String,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub activated: bool,
+    pub fullscreen: bool,
+}
 
 #[derive(Default)]
 pub struct ClientState {
@@ -345,10 +352,6 @@ pub struct DeskState {
     pub dmabuf_state: DmabufState,
     pub dmabuf_global: Option<DmabufGlobal>,
 
-    pub foreign_toplevel: ForeignToplevelManagerState,
-    pub screencopy: ScreencopyState,
-    pub _virtual_pointer: VirtualPointerState,
-    pub virtual_keyboard: VirtualKeyboardState,
     /// Set whenever the screen content may have changed.
     pub needs_redraw: bool,
     published: String,
@@ -461,10 +464,6 @@ impl DeskState {
         let layer_shell_state = WlrLayerShellState::new::<Self>(dh);
         let dmabuf_state = DmabufState::new();
 
-        let foreign_toplevel = ForeignToplevelManagerState::new(dh);
-        let screencopy = ScreencopyState::new(dh);
-        let _virtual_pointer = VirtualPointerState::new(dh);
-        let virtual_keyboard = VirtualKeyboardState::new(dh);
 
         let mut seat = seat_state.new_wl_seat(dh, "seat0");
         let _ = seat.add_keyboard(XkbConfig::default(), 200, 25);
@@ -514,10 +513,6 @@ impl DeskState {
             layer_shell_state,
             dmabuf_state,
             dmabuf_global: None,
-            foreign_toplevel,
-            screencopy,
-            _virtual_pointer,
-            virtual_keyboard,
             needs_redraw: true,
             published: String::new(),
             space,
@@ -677,10 +672,8 @@ impl DeskState {
             self.ui.mark_dock_dirty();
         }
 
-        // 3. Push window snapshots to zwlr_foreign_toplevel_manager_v1 and Dock UI
+        // 3. Push window snapshots to the Dock UI
         let snaps = self.toplevel_snapshots();
-        self.foreign_toplevel
-            .sync_windows(&self.dh, &self.output, &snaps);
         let dock_wins: Vec<DockWindowInfo> = snaps
             .iter()
             .map(|s| DockWindowInfo {
@@ -1523,6 +1516,7 @@ impl DeskState {
                 Keysym::BackSpace => {
                     desk.ui.on_backspace();
                 }
+                Keysym::a | Keysym::A if mods.ctrl && !mods.alt && !mods.logo => desk.ui.select_all_search(),
                 _ if !mods.ctrl && !mods.alt && !mods.logo => {
                     if let Some(ch) = sym.key_char() {
                         desk.ui.on_text_input(ch);
@@ -1603,42 +1597,6 @@ impl DeskState {
         time
     }
 
-    pub fn handle_shell_virtual_key(&mut self, sym: Keysym, utf8: &str, mods_depressed: u32) {
-        self.needs_redraw = true;
-        let mut launch_match = None;
-        let mut action_to_run = None;
-        let ctrl = (mods_depressed & 0x04) != 0;
-        let alt = (mods_depressed & 0x08) != 0;
-        let logo = (mods_depressed & 0x40) != 0;
-
-        if matches!(sym, Keysym::Super_L | Keysym::Super_R) {
-            action_to_run = Some("toggle_grid");
-        } else if alt && sym == Keysym::Tab {
-            action_to_run = Some("cycle_windows");
-        } else if alt && sym == Keysym::F4 {
-            action_to_run = Some("close_active");
-        } else {
-            match sym {
-                Keysym::Escape => action_to_run = Some("escape_shell"),
-                Keysym::Return | Keysym::KP_Enter => {
-                    if let Some(app) = self.ui.top_search_match(&self.all_apps) {
-                        launch_match = Some(app.args.clone());
-                    }
-                }
-                Keysym::BackSpace => {
-                    self.ui.on_backspace();
-                }
-                _ if !ctrl && !alt && !logo => {
-                    for ch in utf8.chars() {
-                        self.ui.on_text_input(ch);
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.apply_shell_key_action(action_to_run, launch_match);
-    }
-
     fn apply_shell_key_action(&mut self, action: Option<&'static str>, launch_match: Option<Vec<String>>) {
         if let Some(args) = launch_match {
             launch_app(&args, &self.socket_name);
@@ -1652,6 +1610,7 @@ impl DeskState {
                 }
             }
             Some("escape_shell") => {
+                self.ui.search_all_selected = false;
                 if !self.ui.search_text.is_empty() {
                     self.ui.search_text.clear();
                     self.ui.scroll_y = 0.0;
@@ -2133,71 +2092,6 @@ delegate_fractional_scale!(DeskState);
 delegate_xdg_activation!(DeskState);
 delegate_cursor_shape!(DeskState);
 delegate_layer_shell!(DeskState);
-
-// wlr & virtual keyboard delegations
-smithay::reexports::wayland_server::delegate_global_dispatch!(
-    DeskState: [
-        smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1: ()
-    ] => ForeignToplevelManagerState
-);
-smithay::reexports::wayland_server::delegate_dispatch!(
-    DeskState: [
-        smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1: ()
-    ] => ForeignToplevelManagerState
-);
-smithay::reexports::wayland_server::delegate_dispatch!(
-    DeskState: [
-        smithay::reexports::wayland_protocols_wlr::foreign_toplevel::v1::server::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1: crate::desk::wlr::ForeignToplevelHandleData
-    ] => ForeignToplevelManagerState
-);
-
-smithay::reexports::wayland_server::delegate_global_dispatch!(
-    DeskState: [
-        smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1: ()
-    ] => ScreencopyState
-);
-smithay::reexports::wayland_server::delegate_dispatch!(
-    DeskState: [
-        smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1: ()
-    ] => ScreencopyState
-);
-smithay::reexports::wayland_server::delegate_dispatch!(
-    DeskState: [
-        smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1: crate::desk::wlr::ScreencopyFrameData
-    ] => ScreencopyState
-);
-
-smithay::reexports::wayland_server::delegate_global_dispatch!(
-    DeskState: [
-        smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::server::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1: ()
-    ] => VirtualPointerState
-);
-smithay::reexports::wayland_server::delegate_dispatch!(
-    DeskState: [
-        smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::server::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1: ()
-    ] => VirtualPointerState
-);
-smithay::reexports::wayland_server::delegate_dispatch!(
-    DeskState: [
-        smithay::reexports::wayland_protocols_wlr::virtual_pointer::v1::server::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1: crate::desk::wlr::VirtualPointerData
-    ] => VirtualPointerState
-);
-
-smithay::reexports::wayland_server::delegate_global_dispatch!(
-    DeskState: [
-        smithay::reexports::wayland_protocols_misc::zwp_virtual_keyboard_v1::server::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1: ()
-    ] => VirtualKeyboardState
-);
-smithay::reexports::wayland_server::delegate_dispatch!(
-    DeskState: [
-        smithay::reexports::wayland_protocols_misc::zwp_virtual_keyboard_v1::server::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1: ()
-    ] => VirtualKeyboardState
-);
-smithay::reexports::wayland_server::delegate_dispatch!(
-    DeskState: [
-        smithay::reexports::wayland_protocols_misc::zwp_virtual_keyboard_v1::server::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1: crate::desk::wlr::VirtualKeyboardData
-    ] => VirtualKeyboardState
-);
 
 #[cfg(test)]
 mod tests {

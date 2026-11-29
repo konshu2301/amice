@@ -539,6 +539,8 @@ pub struct ShellUi {
     pub grid_visible: bool,
     pub search_text: String,
     pub search_focused: bool,
+    /// ctrl+a pressed in the search box: the next character or BackSpace replaces the whole text.
+    pub search_all_selected: bool,
     pub selected_category: usize,
     pub scroll_y: f32,
     max_scroll_y: f32,
@@ -572,6 +574,7 @@ impl ShellUi {
             grid_visible: true,
             search_text: String::new(),
             search_focused: true,
+            search_all_selected: false,
             selected_category: 0,
             scroll_y: 0.0,
             max_scroll_y: 0.0,
@@ -634,6 +637,9 @@ impl ShellUi {
             return false;
         }
         if !ch.is_control() {
+            if std::mem::take(&mut self.search_all_selected) {
+                self.search_text.clear();
+            }
             self.search_text.push(ch);
             self.scroll_y = 0.0;
             self.grid_dirty = true;
@@ -646,11 +652,24 @@ impl ShellUi {
         if !self.grid_visible || !self.search_focused {
             return false;
         }
-        if self.search_text.pop().is_some() {
+        let changed = if std::mem::take(&mut self.search_all_selected) {
+            let had = !self.search_text.is_empty();
+            self.search_text.clear();
+            had
+        } else {
+            self.search_text.pop().is_some()
+        };
+        if changed {
             self.scroll_y = 0.0;
             self.grid_dirty = true;
         }
         true
+    }
+
+    pub fn select_all_search(&mut self) {
+        if self.grid_visible && self.search_focused {
+            self.search_all_selected = !self.search_text.is_empty();
+        }
     }
 
     pub fn set_hover(&mut self, pos: Point<f64, Logical>) {

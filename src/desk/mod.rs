@@ -8,7 +8,6 @@ mod ctl;
 mod host;
 mod state;
 mod ui;
-mod wlr;
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -771,14 +770,11 @@ pub fn run(argv: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         let want_ctl_no_cursor = ctl
             .as_ref()
             .is_some_and(|c| c.pending_screenshots.iter().any(|s| !s.include_cursor));
-        if state.screencopy.has_pending_cursorless() || want_ctl_no_cursor {
+        if want_ctl_no_cursor {
             state.needs_redraw = true;
             if let Some(rgba) =
                 render_pass_capture(&mut backend, &mut state, phys_size, damage, &corner_cuts, false, true)?
             {
-                if state.screencopy.has_pending_cursorless() {
-                    state.screencopy.fulfill_copies(false, phys_size.w, phys_size.h, &rgba);
-                }
                 if let Some(ref mut ctl_srv) = ctl {
                     let mut keep = Vec::new();
                     for pend in ctl_srv.pending_screenshots.drain(..) {
@@ -796,14 +792,11 @@ pub fn run(argv: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         let want_ctl_cursor = ctl
             .as_ref()
             .is_some_and(|c| c.pending_screenshots.iter().any(|s| s.include_cursor));
-        if state.screencopy.has_pending_with_cursor() || want_ctl_cursor {
+        if want_ctl_cursor {
             state.needs_redraw = true;
             if let Some(rgba) =
                 render_pass_capture(&mut backend, &mut state, phys_size, damage, &corner_cuts, true, true)?
             {
-                if state.screencopy.has_pending_with_cursor() {
-                    state.screencopy.fulfill_copies(true, phys_size.w, phys_size.h, &rgba);
-                }
                 if let Some(ref mut ctl_srv) = ctl {
                     for pend in ctl_srv.pending_screenshots.drain(..) {
                         ctl::write_screenshot_reply(pend, phys_size.w, phys_size.h, &rgba);

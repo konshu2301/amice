@@ -32,11 +32,11 @@ const AMICE_INSTRUCTIONS: &str = r#"amice controls a nested Wayland desktop (ami
 
 Core Rules:
 1. Launch apps cleanly: display_launch(command="calculator") or display_search(query="browser", launch_first=true). It starts the display automatically and waits for the window.
-2. Inspect before clicking: display_elements(query="...", role="button") returns names and [x, y] centers. If filtered query/role returns 0 elements, omit query/role to list all active window elements.
+2. Inspect before clicking: display_elements(query="...", role="button") returns names and [x, y] centers. If filtered query/role returns 0 elements, omit query/role to inspect all elements; if still 0 (canvas/Snap/custom UI), call display_screenshot first to see exact layout before clicking/drawing, and verify visually afterward.
 3. Click by name first: display_insta_click(name="Submit", action="click") or set text with action="set_text", text="...", submit=true.
-4. For drawing, sliders, or multi-step mouse/key sequences: prefer display_drag(x1, y1, x2, y2) or display_batch(steps=[...], fast=true) using compact 'drag', 'stroke' (points), or 'clicks' (points) steps to minimize round-trips.
-5. For screenshots: pass crop=[x, y, w, h] / max_width=640 to display_screenshot (and inline_image=true only when no file-read tool is available).
-6. For browsers, prefer CDP tabs: display_tabs(action="navigate", url="https://..."), "list", "new", "switch", "close".
+4. For drawing, sliders, or multi-step mouse/key sequences: prefer display_drag(x1, y1, x2, y2) or display_batch(steps=[...], fast=true) using compact 'drag', 'stroke' (points), or 'clicks' (points) steps inside visible canvas bounds.
+5. For screenshots: pass crop=[x, y, w, h] / max_width=640 to display_screenshot to inspect state (omit max_width when measuring 1:1 click/draw pixel coordinates; pass inline_image=true only when no file-read tool is available).
+6. For browsers: use display_tabs(action="navigate", url="https://...") on Chromium/Brave; on Firefox/non-CDP browsers use display_key('ctrl+l') -> display_type(url) -> display_key('Return').
 7. Finish cleanly: display_control(action="release") returns control to the user.
 
 Direct input (display_click, display_drag, display_type, display_key) auto-acquires agent control."#;
@@ -1278,8 +1278,11 @@ impl AmiceServer {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     let mut out = json!({"ok": ok, "navigated_to": url});
                     if !ok {
+                        out["error"] = json!("No CDP browser tab available");
                         out["tabs"] = json!(self.inspector.list_tabs().await);
-                        out["hint"] = json!("Ensure a CDP browser (Chromium/Chrome/Brave) is launched and open.");
+                        out["hint"] = json!(
+                            "display_tabs only supports CDP browsers (Chromium/Chrome/Brave). For Firefox or non-CDP browsers, use display_key('ctrl+l'), display_type(url_or_query), and display_key('Return')."
+                        );
                     }
                     out
                 }

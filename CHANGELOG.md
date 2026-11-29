@@ -3,6 +3,19 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.4.2] - 2026-11-29
+
+### Added
+- **Shell Search `Ctrl+A` Selection (`src/desk/ui.rs`, `src/desk/state.rs`, `src/desk/ctl.rs`)**: Added `select_all_search` / `search_all_selected` support in `ShellUi` so `Ctrl+A` followed by typing or `BackSpace` replaces the current search text cleanly.
+- **Screenshot Coordinate Scale Metadata (`src/desk/ctl.rs`, `src/client.rs`)**: Included `display_width`, `display_height`, and `coord_note` whenever `crop` or `max_width` scales PNG output relative to compositor display dimensions.
+
+### Changed
+- **Drop Unused `wlr` Compositor Protocols (`src/desk/wlr.rs`, `src/desk/state.rs`, `src/desk/mod.rs`)**: Removed unused `zwlr_foreign_toplevel_manager_v1`, `zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1`, and `zwp_virtual_keyboard_manager_v1` handlers and moved `ToplevelSnapshot` inline into `src/desk/state.rs`.
+- **Small-Model Visual & Non-CDP Guidance (`src/mcp_server.rs`)**: Updated `AMICE_INSTRUCTIONS` to require visual inspection before/after drawing in `0`-element apps, recommend 1:1 unscaled screenshots for pixel measurement, and document Firefox/non-CDP keyboard URL navigation.
+
+### Fixed
+- **Non-CDP `display_tabs` Error & Firefox Fallback Hint (`src/mcp_server.rs`)**: Added an explicit `"error": "No CDP browser tab available"` field and actionable `ctrl+l` -> `display_type` -> `Return` hint when `display_tabs(action="navigate")` runs against Firefox or other non-CDP browsers.
+
 ## [0.4.1] - 2026-11-29
 
 ### Added

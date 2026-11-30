@@ -175,6 +175,13 @@ async fn run_command(args: Vec<String>) {
         "launch" if args.len() > 2 => {
             println!("{}", crate::display::launch_app(&crate::display::shell_join(&args[2..])));
         }
+        "open" if args.len() > 2 => {
+            let res = crate::display::open_url(&args[2]);
+            println!("{}", res);
+            if res.get("ok").and_then(Value::as_bool) != Some(true) {
+                std::process::exit(1);
+            }
+        }
         "control" => {
             let action = args.get(2).map(String::as_str).unwrap_or("status");
             let res = crate::client::ctl_agent_control(action);

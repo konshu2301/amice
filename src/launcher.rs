@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use crate::desk::apps;
 use crate::paths::{
-    ensure_storage_dirs, find_in_path, profiles_dir, project_root, resolve_utf8_lang, state_file,
-    storage_dir,
+    amice_binary, ensure_storage_dirs, find_in_path, profiles_dir, project_root, resolve_utf8_lang,
+    state_file, storage_dir,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +90,8 @@ pub struct DesktopEntry {
     pub wm_class: String,
     pub categories: Vec<String>,
     pub keywords: Vec<String>,
+    #[serde(skip_serializing)]
+    pub mime_types: Vec<String>,
     pub terminal: bool,
     pub desktop_file: String,
 }
@@ -738,6 +740,144 @@ fn cleanup_singleton_locks(dir: &Path) {
     }
 }
 
+fn desktop_exec_quote(s: &str) -> String {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+fn upsert_mimeapps(path: &Path, defaults: &[(&str, &str)]) {
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut in_default = false;
+    let mut saw_default = false;
+    let mut remaining: HashMap<&str, &str> = defaults.iter().copied().collect();
+
+    for raw_line in existing.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_default {
+                for (k, v) in remaining.drain() {
+                    lines.push(format!("{k}={v}"));
+                }
+            }
+            in_default = trimmed == "[Default Applications]";
+            if in_default {
+                saw_default = true;
+            }
+            lines.push(raw_line.to_string());
+            continue;
+        }
+        if in_default {
+            if let Some((k, _)) = trimmed.split_once('=') {
+                let key = k.trim();
+                if let Some(val) = remaining.remove(key) {
+                    lines.push(format!("{key}={val}"));
+                    continue;
+                }
+            }
+        }
+        lines.push(raw_line.to_string());
+    }
+    if in_default {
+        for (k, v) in remaining.drain() {
+            lines.push(format!("{k}={v}"));
+        }
+    }
+    if !saw_default {
+        if !lines.is_empty() && !lines.last().is_some_and(String::is_empty) {
+            lines.push(String::new());
+        }
+        lines.push("[Default Applications]".to_string());
+        for (k, v) in defaults {
+            lines.push(format!("{k}={v}"));
+        }
+    }
+    let next = format!("{}\n", lines.join("\n"));
+    if next != existing {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, next);
+    }
+}
+
+fn write_if_changed(path: &Path, content: &str, mode: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return false;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::write(path, content).is_ok() {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        return true;
+    }
+    false
+}
+
+/// Ensure private XDG URI handlers route `http`/`https` through `amice open` so
+/// external browser sign-in flows stay inside the nested desktop.
+pub fn prepend_path_dir(dir: &Path, current_path: Option<&str>) -> String {
+    let dir_str = dir.to_string_lossy();
+    let mut parts: Vec<String> = vec![dir_str.to_string()];
+    if let Some(cur) = current_path {
+        for entry in cur.split(':').filter(|s| !s.is_empty() && *s != dir_str.as_ref()) {
+            parts.push(entry.to_string());
+        }
+    }
+    parts.join(":")
+}
+
+pub fn ensure_xdg_url_handlers(profile_dir: Option<&Path>) -> Option<PathBuf> {
+    let amice_bin = amice_binary();
+    let bin_dir = storage_dir().join("data/bin");
+    let open_script = bin_dir.join("amice-open");
+    let quoted_bin = format!("'{}'", amice_bin.to_string_lossy().replace('\'', "'\"'\"'"));
+    let quoted_dir = format!("'{}'", bin_dir.to_string_lossy().replace('\'', "'\"'\"'"));
+    let script_body = format!("#!/bin/sh\nexec {quoted_bin} open \"$@\"\n");
+    write_if_changed(&open_script, &script_body, 0o755);
+
+    let fallback_path = format!(
+        "_clean=\"\"; _ifs=\"$IFS\"; IFS=:\nfor _p in $PATH; do [ -n \"$_p\" ] && [ \"$_p\" != {quoted_dir} ] && _clean=\"${{_clean:+$_clean:}}$_p\"; done\nIFS=\"$_ifs\"\nexport PATH=\"$_clean\"\n"
+    );
+    let xdg_open_script = format!(
+        "#!/bin/sh\nfor _a in \"$@\"; do\n  case \"$_a\" in\n    --) break ;;\n    -*) continue ;;\n    file://*) break ;;\n    *://*) exec {quoted_bin} open \"$_a\" ;;\n    *) break ;;\n  esac\ndone\n{fallback_path}exec xdg-open \"$@\"\n"
+    );
+    write_if_changed(&bin_dir.join("xdg-open"), &xdg_open_script, 0o755);
+
+    let gio_script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"open\" ]; then\n  _first=1\n  for _a in \"$@\"; do\n    [ \"$_first\" = 1 ] && _first=0 && continue\n    case \"$_a\" in\n      --) break ;;\n      -*) continue ;;\n      file://*) break ;;\n      *://*) exec {quoted_bin} open \"$_a\" ;;\n      *) break ;;\n    esac\n  done\nfi\n{fallback_path}exec gio \"$@\"\n"
+    );
+    write_if_changed(&bin_dir.join("gio"), &gio_script, 0o755);
+
+    let apps_dir = storage_dir().join("data/applications");
+    let exec_bin = desktop_exec_quote(&amice_bin.to_string_lossy());
+    let browser_desktop = format!(
+        "[Desktop Entry]\nVersion=1.0\nType=Application\nName=amice URI Handler\nExec={exec_bin} open %u\nNoDisplay=true\nStartupNotify=false\nMimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;\n"
+    );
+    let changed = write_if_changed(&apps_dir.join("amice-open.desktop"), &browser_desktop, 0o644);
+
+    let defaults = [
+        ("x-scheme-handler/http", "amice-open.desktop"),
+        ("x-scheme-handler/https", "amice-open.desktop"),
+        ("text/html", "amice-open.desktop"),
+    ];
+    upsert_mimeapps(&apps_dir.join("mimeapps.list"), &defaults);
+    if let Some(pdir) = profile_dir {
+        upsert_mimeapps(&pdir.join("config/mimeapps.list"), &defaults);
+    }
+    if changed {
+        if let Some(upd) = find_in_path("update-desktop-database") {
+            let _ = std::process::Command::new(upd).arg(&apps_dir).output();
+        }
+    }
+    Some(open_script)
+}
+
 pub fn now_epoch_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -875,8 +1015,11 @@ pub fn prepare_command(
         })
         .unwrap_or_default();
 
+    let open_script = ensure_xdg_url_handlers(Some(&profile_dir));
+
     let sdir = storage_dir();
     let mut env = HashMap::from([
+        ("AMICE_ROOT".to_string(), project_root().to_string_lossy().to_string()),
         ("WAYLAND_DISPLAY".to_string(), resolved_socket),
         ("LANG".to_string(), resolve_utf8_lang()),
         ("XDG_SESSION_TYPE".to_string(), "wayland".to_string()),
@@ -898,6 +1041,16 @@ pub fn prepare_command(
         ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON".to_string(), "1".to_string()),
         ("NO_AT_BRIDGE".to_string(), "0".to_string()),
     ]);
+    if let Some(script) = open_script {
+        if let Some(bin_dir) = script.parent() {
+            let cur_path = std::env::var("PATH").ok();
+            env.insert(
+                "PATH".to_string(),
+                prepend_path_dir(bin_dir, cur_path.as_deref()),
+            );
+        }
+        env.insert("BROWSER".to_string(), script.to_string_lossy().to_string());
+    }
     if !resolved_private_a11y.is_empty() {
         env.insert("AT_SPI_BUS_ADDRESS".to_string(), resolved_private_a11y);
     }

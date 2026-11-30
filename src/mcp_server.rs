@@ -1523,6 +1523,7 @@ mod tests {
             icon: "org.gnome.Calculator".into(),
             wm_class: String::new(),
             categories: vec!["Utility".into()],
+            mime_types: vec![],
             keywords: vec!["calc".into()],
             terminal: false,
             desktop_file: "/usr/share/applications/org.gnome.Calculator.desktop".into(),

@@ -626,7 +626,7 @@ impl ShellUi {
             return;
         }
         let next = (self.scroll_y + dy).clamp(0.0, self.max_scroll_y);
-        if (next - self.scroll_y).abs() > 0.5 {
+        if (next - self.scroll_y).abs() > 0.01 {
             self.scroll_y = next;
             self.grid_dirty = true;
         }

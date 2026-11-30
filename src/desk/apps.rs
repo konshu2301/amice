@@ -222,6 +222,10 @@ pub fn parse_desktop_file(file_path: &Path, desktops: &HashSet<String>) -> Optio
             .get("Keywords")
             .map(|c| c.split(';').filter(|s| !s.is_empty()).map(ToString::to_string).collect())
             .unwrap_or_default(),
+        mime_types: data
+            .get("MimeType")
+            .map(|c| c.split(';').filter(|s| !s.is_empty()).map(ToString::to_string).collect())
+            .unwrap_or_default(),
         terminal: data
             .get("Terminal")
             .is_some_and(|s| s.eq_ignore_ascii_case("true")),

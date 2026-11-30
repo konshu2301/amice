@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use smithay::backend::allocator::Fourcc;
+use smithay::backend::egl::{EGLDevice, EGLDisplay};
 use smithay::backend::input::{ButtonState, KeyState};
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
@@ -556,6 +557,65 @@ fn limit_allocator_retention() {
     }
 }
 
+/// Resolve the DRM render node backing the active EGL display so clients allocate
+/// DMA-BUFs on the same GPU as the compositor's GLES renderer (critical on dual-GPU hosts).
+fn renderer_render_node(egl_display: &EGLDisplay) -> Option<std::path::PathBuf> {
+    if let Ok(dev) = EGLDevice::device_for_display(egl_display) {
+        if let Ok(path) = dev.render_device_path() {
+            if path.exists() {
+                return Some(path);
+            }
+        }
+        if let Ok(card_path) = dev.drm_device_path() {
+            if let Some(card_name) = card_path.file_name().and_then(|s| s.to_str()) {
+                let drm_dir = std::path::Path::new("/sys/class/drm")
+                    .join(card_name)
+                    .join("device/drm");
+                if let Ok(entries) = std::fs::read_dir(drm_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with("renderD") {
+                            let cand = std::path::Path::new("/dev/dri").join(name);
+                            if cand.exists() {
+                                return Some(cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mesa_only = apps::MESA_ONLY.load(Ordering::SeqCst);
+    let mut nodes: Vec<(u8, std::path::PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("renderD") {
+                continue;
+            }
+            let dev_path = std::path::Path::new("/dev/dri").join(&name);
+            if !dev_path.exists() {
+                continue;
+            }
+            let vendor = std::fs::read_to_string(entry.path().join("device/vendor"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let prio = if mesa_only && matches!(vendor.as_str(), "0x1002" | "0x8086") {
+                0
+            } else if vendor != "0x10de" {
+                1
+            } else {
+                2
+            };
+            nodes.push((prio, dev_path));
+        }
+    }
+    nodes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    nodes.into_iter().next().map(|(_, p)| p)
+}
+
 /// On machines with an AMD or Intel GPU, load only the Mesa driver, which keeps
 /// the NVIDIA libraries out of the desktop's memory. Apps are not affected.
 /// `AMICE_DESK_GPU=all` turns this off.
@@ -710,9 +770,10 @@ pub fn run(argv: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     {
+        let render_node = renderer_render_node(backend.egl_display());
         let renderer = backend.renderer();
         let formats = renderer.dmabuf_formats();
-        let global = if let Ok(md) = std::fs::metadata("/dev/dri/renderD128") {
+        let global = if let Some(md) = render_node.and_then(|p| std::fs::metadata(p).ok()) {
             use std::os::unix::fs::MetadataExt;
             DmabufFeedbackBuilder::new(md.rdev(), formats.clone())
                 .build()

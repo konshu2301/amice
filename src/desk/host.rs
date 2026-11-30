@@ -179,10 +179,20 @@ impl HostWaylandState {
         } else {
             ax.discrete_y
         };
-        if ax.dx != 0.0 || ax.dy != 0.0 || discrete_x != 0 || discrete_y != 0 {
+        let dx = if ax.dx == 0.0 && ax.v120_x != 0 {
+            ax.v120_x as f64 * (15.0 / 120.0)
+        } else {
+            ax.dx
+        };
+        let dy = if ax.dy == 0.0 && ax.v120_y != 0 {
+            ax.v120_y as f64 * (15.0 / 120.0)
+        } else {
+            ax.dy
+        };
+        if dx != 0.0 || dy != 0.0 || discrete_x != 0 || discrete_y != 0 {
             self.events.push(HostEvent::PointerAxis {
-                dx: ax.dx,
-                dy: ax.dy,
+                dx,
+                dy,
                 discrete_x,
                 discrete_y,
                 source: ax.source,
@@ -712,6 +722,10 @@ impl HostBackend {
 
     pub fn renderer(&mut self) -> &mut GlesRenderer {
         &mut self.renderer
+    }
+
+    pub fn egl_display(&self) -> &EGLDisplay {
+        &self._egl_display
     }
 
     pub fn bind(&mut self) -> Result<(&mut GlesRenderer, GlesTarget<'_>), SwapBuffersError> {

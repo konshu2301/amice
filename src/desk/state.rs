@@ -1345,7 +1345,13 @@ impl DeskState {
                             }
                         }
                         UiHit::DockGridToggle => {
-                            self.ui.toggle_grid();
+                            if self.windows.iter().any(|m| !m.minimized) {
+                                self.minimize_all_windows();
+                                self.ui.grid_visible = true;
+                                self.focus_shell();
+                            } else {
+                                self.ui.toggle_grid();
+                            }
                         }
                         UiHit::GridBackground => {
                             self.ui.search_focused = true;

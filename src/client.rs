@@ -59,7 +59,7 @@ fn ctl_send(socket: Option<&str>, req: &Value, read_timeout_ms: u64) -> Result<V
     serde_json::from_str(line.trim()).map_err(|e| format!("Invalid ctl reply: {e}"))
 }
 
-fn ctl_send_ok(socket: Option<&str>, req: &Value, read_timeout_ms: u64) -> Result<Value, String> {
+pub fn ctl_send_ok(socket: Option<&str>, req: &Value, read_timeout_ms: u64) -> Result<Value, String> {
     let val = ctl_send(socket, req, read_timeout_ms)?;
     if val.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(val)

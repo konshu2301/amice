@@ -13,14 +13,16 @@ use nix::unistd::Pid;
 use serde_json::{Value, json};
 use zbus::object_server::SignalEmitter;
 
+use crate::desk::apps::load_installed_applications;
 use crate::launcher::{
-    now_epoch_secs, prepare_command, resolve_host_dbus_address,
+    ensure_xdg_url_handlers, is_flatpak_command, is_snap_command, now_epoch_secs,
+    prepare_command, resolve_desktop_entry, resolve_host_dbus_address,
 };
 use crate::paths::{
     amice_binary, ensure_storage_dirs, find_in_path, get_version, keyrings_dir, logs_dir,
     project_root, resolve_utf8_lang, runtime_dir, state_file, storage_dir,
 };
-use crate::wm::list_windows;
+use crate::wm::{find_window, list_windows};
 
 pub fn is_pid_alive(pid: i32) -> bool {
     if pid <= 0 {
@@ -110,6 +112,20 @@ fn session_env(
 ) -> HashMap<String, String> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
     env.extend(prepared.clone());
+    env.entry("AMICE_ROOT".to_string())
+        .or_insert_with(|| project_root().to_string_lossy().to_string());
+    if !env.contains_key("BROWSER") {
+        if let Some(script) = ensure_xdg_url_handlers(None) {
+            if let Some(bin_dir) = script.parent() {
+                let cur_path = env.get("PATH").map(String::as_str);
+                env.insert(
+                    "PATH".to_string(),
+                    crate::launcher::prepend_path_dir(bin_dir, cur_path),
+                );
+            }
+            env.insert("BROWSER".to_string(), script.to_string_lossy().to_string());
+        }
+    }
     env.insert("AMICE_HOST_DBUS_ADDRESS".to_string(), host_bus.to_string());
     if let Some(bus) = private_bus {
         env.insert("AMICE_PRIVATE_DBUS_ADDRESS".to_string(), bus.to_string());
@@ -336,9 +352,11 @@ fn update_bus_activation_env(bus_address: &str, wayland_socket: &str, a11y_addre
         return;
     };
     let mut updates = vec![
+        format!("AMICE_ROOT={}", project_root().display()),
         format!("WAYLAND_DISPLAY={wayland_socket}"),
         format!("LANG={}", resolve_utf8_lang()),
         "XDG_SESSION_TYPE=wayland".to_string(),
+        "XDG_CURRENT_DESKTOP=GNOME".to_string(),
         "GDK_BACKEND=wayland".to_string(),
         "QT_QPA_PLATFORM=wayland".to_string(),
         format!("XDG_DATA_HOME={}", storage_dir().join("data").display()),
@@ -348,6 +366,21 @@ fn update_bus_activation_env(bus_address: &str, wayland_socket: &str, a11y_addre
         "QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1".to_string(),
         "NO_AT_BRIDGE=0".to_string(),
     ];
+    let desk_profile = storage_dir().join("profiles/amice-desk");
+    if let Some(script) = ensure_xdg_url_handlers(Some(&desk_profile)) {
+        if let Some(bin_dir) = script.parent() {
+            let cur_path = std::env::var("PATH").ok();
+            updates.push(format!(
+                "PATH={}",
+                crate::launcher::prepend_path_dir(bin_dir, cur_path.as_deref())
+            ));
+        }
+        updates.push(format!(
+            "XDG_CONFIG_HOME={}",
+            desk_profile.join("config").display()
+        ));
+        updates.push(format!("BROWSER={}", script.display()));
+    }
     if let Some(addr) = a11y_address {
         updates.push(format!("AT_SPI_BUS_ADDRESS={addr}"));
     }
@@ -722,16 +755,211 @@ pub fn launch_app(command: &str) -> Value {
         Err(e) => return json!({"ok": false, "error": format!("Failed launching {}: {e}", prepared.argv[0])}),
     };
 
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+
     register_launched_app(&prepared.argv, &prepared.meta);
     json!({
         "ok": true,
-        "pid": child.id(),
+        "pid": pid,
         "app": prepared.meta["app"],
         "profile_dir": prepared.meta["profile_dir"],
         "socket": socket,
         "debug_port": prepared.meta["debug_port"],
         "debug_protocol": prepared.meta["debug_protocol"],
     })
+}
+
+fn host_default_desktop_id() -> Option<String> {
+    let xdg_settings = find_in_path("xdg-settings")?;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut cmd = Command::new(xdg_settings);
+    cmd.args(["get", "default-web-browser"]);
+    if !home.is_empty() {
+        cmd.env("XDG_CONFIG_HOME", std::path::Path::new(&home).join(".config"));
+        cmd.env("XDG_DATA_HOME", std::path::Path::new(&home).join(".local/share"));
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let id = raw.strip_suffix(".desktop").unwrap_or(&raw).trim().to_string();
+    (!id.is_empty()).then_some(id)
+}
+
+fn entry_match_hint(entry: &crate::launcher::DesktopEntry) -> String {
+    std::path::Path::new(&entry.command)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&entry.id)
+        .to_string()
+}
+
+/// Dynamically discover an installed `.desktop` handler for a URL or URI scheme with zero hardcoded app names.
+fn resolve_open_handler(url: &str, open_windows: &[Value]) -> Result<(String, String), String> {
+    let apps = load_installed_applications();
+    let scheme = url
+        .split_once("://")
+        .or_else(|| url.split_once(':'))
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is_web = scheme.is_empty() || matches!(scheme.as_str(), "http" | "https" | "about" | "file");
+    if !is_web {
+        let handler_mime = format!("x-scheme-handler/{scheme}");
+        let mut cands: Vec<_> = apps
+            .iter()
+            .filter(|a| a.id != "amice-open" && a.mime_types.iter().any(|m| m.eq_ignore_ascii_case(&handler_mime)))
+            .collect();
+        cands.sort_by_key(|a| {
+            let confined = is_snap_command(&a.command) || is_flatpak_command(&a.command);
+            let running = find_window(None, None, Some(&entry_match_hint(a)), open_windows).is_some();
+            (!running, confined, a.name.to_lowercase())
+        });
+        if let Some(app) = cands.into_iter().next() {
+            return Ok((app.command.clone(), entry_match_hint(app)));
+        }
+        return Err(format!("No installed application handles URI scheme '{scheme}'"));
+    }
+
+    let host_def = host_default_desktop_id();
+    let mut browsers: Vec<_> = apps
+        .iter()
+        .filter(|a| {
+            a.id != "amice-open"
+                && (a.categories.iter().any(|c| c.eq_ignore_ascii_case("WebBrowser"))
+                    || a.mime_types.iter().any(|m| {
+                        m.eq_ignore_ascii_case("x-scheme-handler/https")
+                            || m.eq_ignore_ascii_case("x-scheme-handler/http")
+                    }))
+        })
+        .collect();
+
+    // Rank: already-running native browser > unconfined native host-default > unconfined native browser > confined browser.
+    browsers.sort_by_key(|a| {
+        let confined = is_snap_command(&a.command) || is_flatpak_command(&a.command);
+        let hint = entry_match_hint(a);
+        let running = find_window(None, None, Some(&hint), open_windows).is_some();
+        let is_default = host_def.as_deref() == Some(a.id.as_str());
+        (confined, !running, !is_default, a.name.to_lowercase())
+    });
+
+    if let Some(browser) = browsers.into_iter().next() {
+        return Ok((browser.command.clone(), entry_match_hint(browser)));
+    }
+    if let Some(args) = resolve_desktop_entry("Web Browser") {
+        if let Some(bin) = args.into_iter().next() {
+            let hint = std::path::Path::new(&bin)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("browser")
+                .to_string();
+            return Ok((bin, hint));
+        }
+    }
+    Err("No web browser installed to open URL".to_string())
+}
+
+/// Route `xdg-open` / `$BROWSER` / custom scheme URIs cleanly inside the nested `amice` desktop.
+pub fn open_url(target: &str) -> Value {
+    let raw = target.trim();
+    if raw.is_empty() || raw.starts_with('-') {
+        return json!({"ok": false, "error": "Invalid URL or file target"});
+    }
+    let valid_uri = raw
+        .split_once("://")
+        .is_some_and(|(s, _)| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b)))
+        || raw.starts_with("about:")
+        || std::path::Path::new(raw).is_file();
+    if !valid_uri {
+        return json!({"ok": false, "error": format!("Unsupported URI or missing file '{raw}'")});
+    }
+
+    let st = status();
+    let running = st.get("running").and_then(Value::as_bool) == Some(true);
+    let socket = st.get("socket").and_then(Value::as_str).unwrap_or("wayland-1");
+    let win_list = if running {
+        list_windows(Some(socket))["windows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let (cmd, hint) = match resolve_open_handler(raw, &win_list) {
+        Ok(pair) => pair,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+
+    if !running {
+        return launch_app(&shell_join(&[cmd, raw.to_string()]));
+    }
+
+    let existing = find_window(None, None, Some(&hint), &win_list);
+    if existing.is_none() {
+        return launch_app(&shell_join(&[cmd, raw.to_string()]));
+    }
+
+    let host_bus = resolve_host_dbus_address(None);
+    let private_bus = st.get("bus").and_then(|b| b.get("address")).and_then(Value::as_str);
+    let private_a11y = st.get("a11y").and_then(|a| a.get("address")).and_then(Value::as_str);
+    let prepared = match prepare_command(
+        &[cmd, raw.to_string()],
+        Some(socket),
+        None,
+        Some(&host_bus),
+        private_bus,
+        private_a11y,
+    ) {
+        Ok(p) => p,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    let proc_env = session_env(&prepared.env, &host_bus, private_bus, private_a11y);
+    let _ = fs::create_dir_all(logs_dir());
+    let Ok((out_f, err_f)) = append_log(&logs_dir().join("apps.out")) else {
+        return json!({"ok": false, "error": "Failed opening storage/logs/apps.out"});
+    };
+    let child = detached(
+        Command::new(&prepared.argv[0])
+            .args(&prepared.argv[1..])
+            .env_clear()
+            .envs(&proc_env),
+    )
+    .stdout(Stdio::from(out_f))
+    .stderr(Stdio::from(err_f))
+    .spawn();
+
+    match child {
+        Ok(mut c) => {
+            let pid = c.id();
+            std::thread::spawn(move || {
+                let _ = c.wait();
+            });
+            if let Some(wid) = existing.as_ref().and_then(|w| w["id"].as_i64()) {
+                std::thread::sleep(Duration::from_millis(120));
+                let _ = crate::client::ctl_send_ok(
+                    Some(socket),
+                    &json!({"op": "window", "action": "focus", "window_id": wid}),
+                    300,
+                );
+            }
+            json!({
+                "ok": true,
+                "pid": pid,
+                "app": prepared.meta["app"],
+                "url": raw,
+                "reused_window": true,
+                "socket": socket,
+            })
+        }
+        Err(e) => json!({"ok": false, "error": format!("Failed opening target '{raw}': {e}")}),
+    }
 }
 
 pub fn stop() -> Value {

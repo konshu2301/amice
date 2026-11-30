@@ -1647,7 +1647,90 @@ fn draw_win_btn(
     }
 }
 
-/// Renders the amice SVG pointer cursor plus optional keystroke HUD card.
+pub const RIPPLE_SIZE: i32 = 64;
+const RIPPLE_DURATION_SECS: f32 = 0.42;
+const MAX_CLICK_RIPPLES: usize = 8;
+
+/// Active pointer click ripple animation rendered beneath the cursor.
+pub struct ClickRipple {
+    pub x: f64,
+    pub y: f64,
+    pub started: Instant,
+    pub button: u32,
+    pub buffer: MemoryRenderBuffer,
+}
+
+fn ripple_rgb_for_button(button: u32) -> [u8; 3] {
+    match button {
+        0x111 => [244, 215, 114], // Right-click: warm gold accent
+        0x112 => [92, 214, 166],  // Middle-click: mint cyan
+        _ => [156, 198, 119],     // Left-click / default: olive accent
+    }
+}
+
+fn stroke_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, width: f32, rgba: [u8; 4]) {
+    if r <= 0.0 || width <= 0.0 || rgba[3] == 0 {
+        return;
+    }
+    if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+        paint.anti_alias = true;
+        let stroke = Stroke { width, ..Stroke::default() };
+        pixmap.stroke_path(&path, &paint, &stroke, SkiaTransform::identity(), None);
+    }
+}
+
+fn draw_ripple_pixmap(t: f32, button: u32) -> Option<Pixmap> {
+    if !t.is_finite() || !(0.0..1.0).contains(&t) {
+        return None;
+    }
+    let mut pixmap = Pixmap::new(RIPPLE_SIZE as u32, RIPPLE_SIZE as u32)?;
+    let center = (RIPPLE_SIZE as f32) * 0.5;
+    let rgb = ripple_rgb_for_button(button);
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let fade = (1.0 - t).powf(1.35);
+
+    let r_outer = 4.5 + 23.5 * ease;
+    let fill_alpha = (60.0 * fade).round().clamp(0.0, 255.0) as u8;
+    if fill_alpha > 0 {
+        if let Some(path) = PathBuilder::from_circle(center, center, r_outer) {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(rgb[0], rgb[1], rgb[2], fill_alpha);
+            paint.anti_alias = true;
+            pixmap.fill_path(&path, &paint, FillRule::Winding, SkiaTransform::identity(), None);
+        }
+    }
+
+    let ring_alpha = (235.0 * fade).round().clamp(0.0, 255.0) as u8;
+    stroke_circle(
+        &mut pixmap,
+        center,
+        center,
+        r_outer,
+        (2.6 - 1.3 * ease).max(1.0),
+        [rgb[0], rgb[1], rgb[2], ring_alpha],
+    );
+
+    if t < 0.72 {
+        let t2 = (t / 0.72).clamp(0.0, 1.0);
+        let ease2 = 1.0 - (1.0 - t2).powi(2);
+        let fade2 = (1.0 - t2).powi(2);
+        let inner_alpha = (205.0 * fade2).round().clamp(0.0, 255.0) as u8;
+        stroke_circle(
+            &mut pixmap,
+            center,
+            center,
+            2.0 + 14.5 * ease2,
+            (1.8 - 0.9 * t2).max(0.8),
+            [244, 249, 241, inner_alpha],
+        );
+    }
+
+    Some(pixmap)
+}
+
+/// Renders the amice SVG pointer cursor, click ripples, and optional keystroke HUD card.
 pub struct PointerAndHudRenderer {
     pub cursor_buffer: Option<MemoryRenderBuffer>,
     pub hotspot: Point<i32, Logical>,
@@ -1658,6 +1741,9 @@ pub struct PointerAndHudRenderer {
     pub hud_buffer: MemoryRenderBuffer,
     pub hud_size: Size<i32, Logical>,
     hud_dirty: bool,
+    ripple_enabled: bool,
+    ripples: Vec<ClickRipple>,
+    ripple_pool: Vec<MemoryRenderBuffer>,
 }
 
 fn hud_key_label(raw: &str) -> String {
@@ -1719,6 +1805,8 @@ impl PointerAndHudRenderer {
 
         let hud_enabled = !std::env::var("AMICE_KEY_HUD")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let ripple_enabled = !std::env::var("AMICE_CLICK_RIPPLE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
 
         Self {
             cursor_buffer,
@@ -1730,7 +1818,69 @@ impl PointerAndHudRenderer {
             hud_buffer: MemoryRenderBuffer::new(Fourcc::Abgr8888, (1, 1), 1, Transform::Normal, None),
             hud_size: Size::from((0, 0)),
             hud_dirty: false,
+            ripple_enabled,
+            ripples: Vec::new(),
+            ripple_pool: Vec::new(),
         }
+    }
+
+    pub fn trigger_ripple(&mut self, x: f64, y: f64, button: u32) {
+        if !self.ripple_enabled {
+            return;
+        }
+        if self.ripples.len() >= MAX_CLICK_RIPPLES {
+            let oldest = self.ripples.remove(0);
+            if self.ripple_pool.len() < MAX_CLICK_RIPPLES {
+                self.ripple_pool.push(oldest.buffer);
+            }
+        }
+        let mut buf = self.ripple_pool.pop().unwrap_or_else(|| {
+            MemoryRenderBuffer::new(
+                Fourcc::Abgr8888,
+                (RIPPLE_SIZE, RIPPLE_SIZE),
+                1,
+                Transform::Normal,
+                None,
+            )
+        });
+        if let Some(pix) = draw_ripple_pixmap(0.0, button) {
+            pixmap_into_memory_buffer(&mut buf, &pix);
+        }
+        self.ripples.push(ClickRipple {
+            x,
+            y,
+            started: Instant::now(),
+            button,
+            buffer: buf,
+        });
+    }
+
+    pub fn update_ripples(&mut self) -> &[ClickRipple] {
+        let mut i = 0;
+        while i < self.ripples.len() {
+            let elapsed = self.ripples[i].started.elapsed().as_secs_f32();
+            if elapsed >= RIPPLE_DURATION_SECS {
+                let dead = self.ripples.remove(i);
+                if self.ripple_pool.len() < MAX_CLICK_RIPPLES {
+                    self.ripple_pool.push(dead.buffer);
+                }
+                continue;
+            }
+            let t = (elapsed / RIPPLE_DURATION_SECS).clamp(0.0, 1.0);
+            if let Some(pix) = draw_ripple_pixmap(t, self.ripples[i].button) {
+                pixmap_into_memory_buffer(&mut self.ripples[i].buffer, &pix);
+            }
+            i += 1;
+        }
+        &self.ripples
+    }
+
+    pub fn is_animating(&self) -> bool {
+        !self.ripples.is_empty()
+            || self.hud_dirty
+            || self
+                .hud_updated
+                .is_some_and(|u| u.elapsed().as_secs_f32() >= 1.65)
     }
 
     pub fn show_text(&mut self, text: &str) {
@@ -1837,7 +1987,9 @@ pub fn corner_cut_rects(size: Size<i32, smithay::utils::Physical>, radius: i32) 
 
 #[cfg(test)]
 mod tests {
-    use super::hud_key_label;
+    use super::{
+        draw_ripple_pixmap, hud_key_label, PointerAndHudRenderer, MAX_CLICK_RIPPLES, RIPPLE_SIZE,
+    };
 
     #[test]
     fn hud_labels_modifiers_and_keys() {
@@ -1848,5 +2000,23 @@ mod tests {
         assert_eq!(hud_key_label("l"), "L");
         assert_eq!(hud_key_label("f5"), "F5");
         assert_eq!(hud_key_label("F12"), "F12");
+    }
+
+    #[test]
+    fn click_ripple_draws_and_caps_concurrent_ripples() {
+        let early = draw_ripple_pixmap(0.25, 0x110).expect("active ripple pixmap");
+        assert_eq!(early.width() as i32, RIPPLE_SIZE);
+        assert!(early.pixels().iter().any(|p| p.alpha() > 0));
+        assert!(draw_ripple_pixmap(1.0, 0x110).is_none());
+
+        let right = draw_ripple_pixmap(0.25, 0x111).expect("right-click ripple");
+        assert_ne!(early.data(), right.data());
+
+        let mut hud = PointerAndHudRenderer::new();
+        for i in 0..(MAX_CLICK_RIPPLES + 3) {
+            hud.trigger_ripple(100.0 + i as f64, 200.0, 0x110);
+        }
+        assert!(hud.is_animating());
+        assert_eq!(hud.update_ripples().len(), MAX_CLICK_RIPPLES);
     }
 }

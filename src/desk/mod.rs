@@ -44,7 +44,7 @@ use smithay::wayland::shell::wlr_layer::Layer;
 
 use host::{HostBackend, HostEvent};
 use state::{ClientState, DeskState};
-use ui::{corner_cut_rects, SSD_BORDER, SSD_TITLEBAR_HEIGHT};
+use ui::{corner_cut_rects, RIPPLE_SIZE, SSD_BORDER, SSD_TITLEBAR_HEIGHT};
 
 render_elements! {
     pub DeskElement<=GlesRenderer>;
@@ -295,7 +295,6 @@ fn compose_elements(
         let ptr_y = state.pointer_loc.y.round() as i32;
 
         if let Some(hud_alpha) = state.ptr_hud.poll_hud(&state.ui.fonts) {
-            state.needs_redraw = true;
             if state.ptr_hud.hud_size.w > 0 && state.ptr_hud.hud_size.h > 0 {
                 let badge_bottom = ptr_y - state.ptr_hud.hotspot.y + state.ptr_hud.cursor_size.h;
                 let hx = (ptr_x + 20).min(state.output_size().w - state.ptr_hud.hud_size.w - 8).max(4);
@@ -351,6 +350,22 @@ fn compose_elements(
                 ) {
                     elements.push(DeskElement::Memory(elem));
                 }
+            }
+        }
+
+        let half_ripple = (RIPPLE_SIZE as f64) * 0.5;
+        let ripple_size = Size::from((RIPPLE_SIZE, RIPPLE_SIZE));
+        for ripple in state.ptr_hud.update_ripples() {
+            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                Point::<f64, Physical>::from((ripple.x - half_ripple, ripple.y - half_ripple)),
+                &ripple.buffer,
+                None,
+                None,
+                Some(ripple_size),
+                Kind::Unspecified,
+            ) {
+                elements.push(DeskElement::Memory(elem));
             }
         }
     }
@@ -866,6 +881,10 @@ pub fn run(argv: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        if !state.needs_redraw && state.ptr_hud.is_animating() && last_draw.elapsed().as_millis() >= 16 {
+            state.needs_redraw = true;
+        }
+
         // Redraw only on change and wait on host/client/ctl fds to keep idle CPU near zero.
         // Capture passes rebind the surface above, so they must be followed by a visible pass.
         if !state.needs_redraw {
@@ -883,7 +902,6 @@ pub fn run(argv: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             )?;
             continue;
         }
-        // compose_elements sets the flag again while the keystroke card is animating.
         state.needs_redraw = false;
         last_draw = Instant::now();
 

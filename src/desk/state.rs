@@ -1265,6 +1265,9 @@ impl DeskState {
         self.needs_redraw = true;
         let loc = self.pointer_loc;
         let serial = SERIAL_COUNTER.next_serial();
+        if state == ButtonState::Pressed {
+            self.ptr_hud.trigger_ripple(loc.x, loc.y, button);
+        }
 
         if state == ButtonState::Released && !matches!(self.grab, GrabMode::None) {
             self.grab = GrabMode::None;

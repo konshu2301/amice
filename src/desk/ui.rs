@@ -1163,129 +1163,11 @@ impl ShellUi {
         let sb_x = ((screen_w as f32) - sb_w) * 0.5;
         let sb_y = 16.0f32;
 
-        let sb_bg = if self.search_focused {
-            [6, 36, 28, (0.80 * 255.0) as u8]
-        } else {
-            [6, 36, 28, (0.64 * 255.0) as u8]
-        };
-        let sb_border = if self.search_focused {
-            [156, 198, 119, 255]
-        } else {
-            [156, 198, 119, 86]
-        };
-        fill_round_rect(&mut pixmap, sb_x, sb_y, sb_w, sb_h, 21.0, sb_bg);
-        stroke_round_rect(&mut pixmap, [sb_x + 0.5, sb_y + 0.5, sb_w - 1.0, sb_h - 1.0], 21.0, 1.0, sb_border, false);
-
-        // Search magnifier glyph
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(198, 224, 206, 220);
-        paint.anti_alias = true;
-        if let Some(circle) = PathBuilder::from_circle(sb_x + 22.0, sb_y + 20.0, 5.5) {
-            let stroke = Stroke { width: 1.8, ..Stroke::default() };
-            pixmap.stroke_path(&circle, &paint, &stroke, SkiaTransform::identity(), None);
-        }
-        let mut handle = PathBuilder::new();
-        handle.move_to(sb_x + 26.0, sb_y + 24.0);
-        handle.line_to(sb_x + 30.0, sb_y + 28.0);
-        if let Some(p) = handle.finish() {
-            let stroke = Stroke { width: 1.8, ..Stroke::default() };
-            pixmap.stroke_path(&p, &paint, &stroke, SkiaTransform::identity(), None);
-        }
-
-        let text_x = sb_x + 40.0;
-        let text_limit = sb_w - 60.0;
-        if self.search_text.is_empty() {
-            self.fonts.draw_text(
-                &mut pixmap,
-                "Type to search",
-                text_x,
-                sb_y + 26.5,
-                15.0,
-                [188, 216, 196, 210],
-                false,
-                Some(text_limit),
-            );
-        } else {
-            let tw = self.fonts.draw_text(
-                &mut pixmap,
-                &self.search_text,
-                text_x,
-                sb_y + 26.5,
-                15.0,
-                [244, 249, 241, 255],
-                false,
-                Some(text_limit),
-            );
-            if self.search_focused {
-                let mut caret = Paint::default();
-                caret.set_color_rgba8(244, 215, 114, 255);
-                if let Some(r) = Rect::from_xywh(text_x + tw + 2.0, sb_y + 11.0, 1.5, 20.0) {
-                    pixmap.fill_rect(r, &caret, SkiaTransform::identity(), None);
-                }
-            }
-        }
-        if self.search_text.is_empty() && self.search_focused {
-            let mut caret = Paint::default();
-            caret.set_color_rgba8(244, 215, 114, 230);
-            if let Some(r) = Rect::from_xywh(text_x, sb_y + 11.0, 1.5, 20.0) {
-                pixmap.fill_rect(r, &caret, SkiaTransform::identity(), None);
-            }
-        }
-
-        self.grid_hits.push(HitRect {
-            rect: Rectangle::new((sb_x.round() as i32, sb_y.round() as i32).into(), (sb_w.round() as i32, sb_h.round() as i32).into()),
-            hit: UiHit::SearchBar,
-            tooltip: None,
-        });
-
         // 2. Category Pills Row
         let pill_pad_x = 12.0f32;
         let pill_gap = 8.0f32;
         let pill_h = 26.0f32;
         let cat_y = sb_y + sb_h + 14.0;
-        let cat_widths: Vec<f32> = CATEGORIES
-            .iter()
-            .enumerate()
-            .map(|(idx, (lbl, _))| {
-                self.fonts.measure_width(lbl, 12.0, idx == self.selected_category) + pill_pad_x * 2.0
-            })
-            .collect();
-        let total_cat_w: f32 = cat_widths.iter().sum::<f32>() + pill_gap * (CATEGORIES.len().saturating_sub(1) as f32);
-        let mut cat_x = ((screen_w as f32) - total_cat_w) * 0.5;
-        if cat_x < 16.0 {
-            cat_x = 16.0;
-        }
-
-        for (idx, ((label, _), pw)) in CATEGORIES.iter().zip(cat_widths.iter()).enumerate() {
-            let hit = UiHit::Category(idx);
-            let active = idx == self.selected_category;
-            let hovered = self.hovered.as_ref() == Some(&hit);
-            let (bg, border, fg) = if active {
-                ([156, 198, 119, 255], [244, 215, 114, 255], [6, 36, 26, 255])
-            } else if hovered {
-                ([14, 87, 68, 178], [156, 198, 119, 130], [255, 255, 255, 255])
-            } else {
-                ([6, 36, 28, 148], [156, 198, 119, 64], [214, 234, 220, 255])
-            };
-            fill_round_rect(&mut pixmap, cat_x, cat_y, *pw, pill_h, 13.0, bg);
-            stroke_round_rect(&mut pixmap, [cat_x + 0.5, cat_y + 0.5, *pw - 1.0, pill_h - 1.0], 13.0, 1.0, border, false);
-            self.fonts.draw_text(
-                &mut pixmap,
-                label,
-                cat_x + pill_pad_x,
-                cat_y + 17.5,
-                12.0,
-                fg,
-                active,
-                Some(*pw - pill_pad_x * 2.0),
-            );
-            self.grid_hits.push(HitRect {
-                rect: Rectangle::new((cat_x.round() as i32, cat_y.round() as i32).into(), (pw.round() as i32, pill_h.round() as i32).into()),
-                hit,
-                tooltip: None,
-            });
-            cat_x += *pw + pill_gap;
-        }
 
         // 3. Scrollable App Grid
         let area_top = (cat_y + pill_h + 14.0).round() as i32;
@@ -1378,18 +1260,135 @@ impl ShellUi {
                 });
             }
 
-            // Clear top overflow strip if tiles scrolled partly above area_top
-            if area_top > 0 {
-                let pw = pixmap.width() as usize;
-                let clear_rows = (area_top as usize).min(grid_h as usize);
-                // Re-clear top search/category strip only below cat_y+pill_h..area_top
-                let mask_start = ((cat_y + pill_h + 1.0).round() as usize).min(clear_rows);
-                let data = pixmap.data_mut();
-                for y in mask_start..clear_rows {
-                    let row_off = y * pw * 4;
-                    data[row_off..row_off + pw * 4].fill(0);
+        }
+
+        // Tiles scrolled past the top edge must never paint over the search bar or
+        // category pills: wipe the whole header strip, then draw the header on top.
+        {
+            let pw = pixmap.width() as usize;
+            let clear_rows = (area_top.max(0) as usize).min(grid_h as usize);
+            let data = pixmap.data_mut();
+            data[..clear_rows * pw * 4].fill(0);
+        }
+
+        // Header (search bar + category pills) is drawn last so it always sits above the grid.
+        let sb_bg = if self.search_focused {
+            [6, 36, 28, (0.80 * 255.0) as u8]
+        } else {
+            [6, 36, 28, (0.64 * 255.0) as u8]
+        };
+        let sb_border = if self.search_focused {
+            [156, 198, 119, 255]
+        } else {
+            [156, 198, 119, 86]
+        };
+        fill_round_rect(&mut pixmap, sb_x, sb_y, sb_w, sb_h, 21.0, sb_bg);
+        stroke_round_rect(&mut pixmap, [sb_x + 0.5, sb_y + 0.5, sb_w - 1.0, sb_h - 1.0], 21.0, 1.0, sb_border, false);
+
+        // Search magnifier glyph
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(198, 224, 206, 220);
+        paint.anti_alias = true;
+        if let Some(circle) = PathBuilder::from_circle(sb_x + 22.0, sb_y + 20.0, 5.5) {
+            let stroke = Stroke { width: 1.8, ..Stroke::default() };
+            pixmap.stroke_path(&circle, &paint, &stroke, SkiaTransform::identity(), None);
+        }
+        let mut handle = PathBuilder::new();
+        handle.move_to(sb_x + 26.0, sb_y + 24.0);
+        handle.line_to(sb_x + 30.0, sb_y + 28.0);
+        if let Some(p) = handle.finish() {
+            let stroke = Stroke { width: 1.8, ..Stroke::default() };
+            pixmap.stroke_path(&p, &paint, &stroke, SkiaTransform::identity(), None);
+        }
+
+        let text_x = sb_x + 40.0;
+        let text_limit = sb_w - 60.0;
+        if self.search_text.is_empty() {
+            self.fonts.draw_text(
+                &mut pixmap,
+                "Type to search",
+                text_x,
+                sb_y + 26.5,
+                15.0,
+                [188, 216, 196, 210],
+                false,
+                Some(text_limit),
+            );
+        } else {
+            let tw = self.fonts.draw_text(
+                &mut pixmap,
+                &self.search_text,
+                text_x,
+                sb_y + 26.5,
+                15.0,
+                [244, 249, 241, 255],
+                false,
+                Some(text_limit),
+            );
+            if self.search_focused {
+                let mut caret = Paint::default();
+                caret.set_color_rgba8(244, 215, 114, 255);
+                if let Some(r) = Rect::from_xywh(text_x + tw + 2.0, sb_y + 11.0, 1.5, 20.0) {
+                    pixmap.fill_rect(r, &caret, SkiaTransform::identity(), None);
                 }
             }
+        }
+        if self.search_text.is_empty() && self.search_focused {
+            let mut caret = Paint::default();
+            caret.set_color_rgba8(244, 215, 114, 230);
+            if let Some(r) = Rect::from_xywh(text_x, sb_y + 11.0, 1.5, 20.0) {
+                pixmap.fill_rect(r, &caret, SkiaTransform::identity(), None);
+            }
+        }
+
+        self.grid_hits.push(HitRect {
+            rect: Rectangle::new((sb_x.round() as i32, sb_y.round() as i32).into(), (sb_w.round() as i32, sb_h.round() as i32).into()),
+            hit: UiHit::SearchBar,
+            tooltip: None,
+        });
+
+        let cat_widths: Vec<f32> = CATEGORIES
+            .iter()
+            .enumerate()
+            .map(|(idx, (lbl, _))| {
+                self.fonts.measure_width(lbl, 12.0, idx == self.selected_category) + pill_pad_x * 2.0
+            })
+            .collect();
+        let total_cat_w: f32 = cat_widths.iter().sum::<f32>() + pill_gap * (CATEGORIES.len().saturating_sub(1) as f32);
+        let mut cat_x = ((screen_w as f32) - total_cat_w) * 0.5;
+        if cat_x < 16.0 {
+            cat_x = 16.0;
+        }
+
+        for (idx, ((label, _), pw)) in CATEGORIES.iter().zip(cat_widths.iter()).enumerate() {
+            let hit = UiHit::Category(idx);
+            let active = idx == self.selected_category;
+            let hovered = self.hovered.as_ref() == Some(&hit);
+            let (bg, border, fg) = if active {
+                ([156, 198, 119, 255], [244, 215, 114, 255], [6, 36, 26, 255])
+            } else if hovered {
+                ([14, 87, 68, 178], [156, 198, 119, 130], [255, 255, 255, 255])
+            } else {
+                ([6, 36, 28, 148], [156, 198, 119, 64], [214, 234, 220, 255])
+            };
+            fill_round_rect(&mut pixmap, cat_x, cat_y, *pw, pill_h, 13.0, bg);
+            stroke_round_rect(&mut pixmap, [cat_x + 0.5, cat_y + 0.5, *pw - 1.0, pill_h - 1.0], 13.0, 1.0, border, false);
+            self.fonts.draw_text(
+                &mut pixmap,
+                label,
+                cat_x + pill_pad_x,
+                cat_y + 17.5,
+                12.0,
+                fg,
+                active,
+                Some(*pw - pill_pad_x * 2.0),
+            );
+            self.grid_hits.push(HitRect {
+                rect: Rectangle::new((cat_x.round() as i32, cat_y.round() as i32).into(), (pw.round() as i32, pill_h.round() as i32).into()),
+                hit,
+                tooltip: None,
+            });
+            cat_x += *pw + pill_gap;
         }
 
         // Scrollbar indicator

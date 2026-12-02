@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-02
+
+### Security
+- **Headless Private Keyring Unlock (`src/display.rs`)**: Added `keyring_secret` and `spawn_helper_with_stdin` to start `gnome-keyring-daemon --unlock` with `AMICE_KEYRING_PASS` or a `0o600` `.unlock` key and default collection `login`, preventing `gcr-prompter` hangs when Secret Service is used headlessly.
+
 ## [0.4.7] - 2026-12-02
 
 ### Security

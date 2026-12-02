@@ -87,13 +87,11 @@ async fn get_bbox(node: &AccessibleProxy<'_>) -> [i32; 4] {
         return [0, 0, 0, 0];
     };
     let mut rect = comp.get_extents(CoordType::Screen).await.unwrap_or((0, 0, 0, 0));
-    if (rect.0 == 0 && rect.1 == 0) || rect.0 <= -100_000 || rect.1 <= -100_000 {
-        if let Ok(win_rect) = comp.get_extents(CoordType::Window).await {
-            if win_rect.0 > -100_000 && win_rect.1 > -100_000 && (win_rect.0 != 0 || win_rect.1 != 0) {
+    if ((rect.0 == 0 && rect.1 == 0) || rect.0 <= -100_000 || rect.1 <= -100_000)
+        && let Ok(win_rect) = comp.get_extents(CoordType::Window).await
+            && win_rect.0 > -100_000 && win_rect.1 > -100_000 && (win_rect.0 != 0 || win_rect.1 != 0) {
                 rect = win_rect;
             }
-        }
-    }
     if rect.0 <= -100_000 || rect.1 <= -100_000 {
         return [0, 0, 0, 0];
     }
@@ -340,11 +338,10 @@ pub async fn dump_ui_tree_capped(
         Some(p) => find_application_by_pid(&root, conn.connection(), p).await,
         None => None,
     };
-    if target_app.is_none() {
-        if let Some(pat) = app_name.filter(|s| !s.is_empty()) {
+    if target_app.is_none()
+        && let Some(pat) = app_name.filter(|s| !s.is_empty()) {
             target_app = find_application(&root, conn.connection(), pat).await;
         }
-    }
 
     let app = match target_app {
         Some(a) => a,
@@ -457,11 +454,10 @@ pub async fn find_elements(
             .unwrap_or("")
             .to_lowercase();
 
-        if let Some(rf) = &role_filter {
-            if !el_role.contains(rf.as_str()) {
+        if let Some(rf) = &role_filter
+            && !el_role.contains(rf.as_str()) {
                 continue;
             }
-        }
 
         if q == name {
             exact.push(el);

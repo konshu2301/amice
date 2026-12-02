@@ -1091,11 +1091,10 @@ impl DeskState {
 
     pub fn close_window(&mut self, win_id: u64) {
         self.needs_redraw = true;
-        if let Some(mw) = self.windows.iter().find(|w| w.id == win_id) {
-            if let Some(tl) = mw.window.toplevel() {
+        if let Some(mw) = self.windows.iter().find(|w| w.id == win_id)
+            && let Some(tl) = mw.window.toplevel() {
                 tl.send_close();
             }
-        }
     }
 
     fn find_win_id_by_wl(&self, surf: &WlSurface) -> Option<u64> {
@@ -1144,13 +1143,11 @@ impl DeskState {
         }
         // 2. Check windows (and skip shell if inside window or SSD chrome)
         if let Some((win_id, win, loc)) = self.top_window_under(pos) {
-            if let Some(mw) = self.windows.iter().find(|m| m.id == win_id) {
-                if mw.has_ssd && !mw.maximized && !mw.fullscreen {
-                    if SsdRenderer::hit_test_titlebar(loc, win.geometry().size, pos).is_some() {
+            if let Some(mw) = self.windows.iter().find(|m| m.id == win_id)
+                && mw.has_ssd && !mw.maximized && !mw.fullscreen
+                    && SsdRenderer::hit_test_titlebar(loc, win.geometry().size, pos).is_some() {
                         return None;
                     }
-                }
-            }
             let render_loc = loc - win.geometry().loc;
             if let Some((surf, offset)) = win.surface_under(pos - render_loc.to_f64(), WindowSurfaceType::ALL) {
                 return Some((FocusTarget::from(surf), (render_loc + offset).to_f64()));
@@ -1230,13 +1227,11 @@ impl DeskState {
             mw.hovered_btn = None;
         }
         let under_win = self.top_window_under(clamped);
-        if let Some((wid, win, wloc)) = &under_win {
-            if let Some(mw) = self.windows.iter_mut().find(|m| m.id == *wid) {
-                if mw.has_ssd && !mw.maximized && !mw.fullscreen {
+        if let Some((wid, win, wloc)) = &under_win
+            && let Some(mw) = self.windows.iter_mut().find(|m| m.id == *wid)
+                && mw.has_ssd && !mw.maximized && !mw.fullscreen {
                     mw.hovered_btn = SsdRenderer::hit_test_titlebar(*wloc, win.geometry().size, clamped);
                 }
-            }
-        }
 
         // Update Shell UI hover only when pointer isn't over an open window
         if under_win.is_none() {
@@ -1849,8 +1844,8 @@ impl XdgShellHandler for DeskState {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, _serial: Serial) {
-        if let Some(wid) = self.find_win_id_by_wl(surface.wl_surface()) {
-            if let Some(mw) = self.windows.iter().find(|m| m.id == wid) {
+        if let Some(wid) = self.find_win_id_by_wl(surface.wl_surface())
+            && let Some(mw) = self.windows.iter().find(|m| m.id == wid) {
                 let loc = self.space.element_location(&mw.window).unwrap_or(mw.saved_loc);
                 self.grab = GrabMode::Move {
                     win_id: wid,
@@ -1858,7 +1853,6 @@ impl XdgShellHandler for DeskState {
                     start_loc: loc,
                 };
             }
-        }
     }
 
     fn resize_request(
@@ -1868,8 +1862,8 @@ impl XdgShellHandler for DeskState {
         _serial: Serial,
         edges: ResizeEdge,
     ) {
-        if let Some(wid) = self.find_win_id_by_wl(surface.wl_surface()) {
-            if let Some(mw) = self.windows.iter().find(|m| m.id == wid) {
+        if let Some(wid) = self.find_win_id_by_wl(surface.wl_surface())
+            && let Some(mw) = self.windows.iter().find(|m| m.id == wid) {
                 let loc = self.space.element_location(&mw.window).unwrap_or(mw.saved_loc);
                 let sz = mw.window.geometry().size;
                 self.grab = GrabMode::Resize {
@@ -1880,7 +1874,6 @@ impl XdgShellHandler for DeskState {
                     edges,
                 };
             }
-        }
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -1894,11 +1887,10 @@ impl XdgShellHandler for DeskState {
         if let Ok(root) = find_popup_root_surface(&popup) {
             let root_target = FocusTarget::from(root);
             if let Ok(mut grab) = self.popups.grab_popup(root_target, popup, &self.seat, serial) {
-                if let Some(kbd) = self.seat.get_keyboard() {
-                    if !kbd.is_grabbed() {
+                if let Some(kbd) = self.seat.get_keyboard()
+                    && !kbd.is_grabbed() {
                         kbd.set_focus(self, grab.current_grab(), serial);
                     }
-                }
                 if let Some(ptr) = self.seat.get_pointer() {
                     ptr.set_grab(
                         self,

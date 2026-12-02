@@ -741,12 +741,11 @@ impl ShellUi {
         let ix = pos.x.round() as i32;
         let iy = pos.y.round() as i32;
         for h in &self.dock_hits {
-            if h.rect.contains((ix, iy)) {
-                if let Some(ref t) = h.tooltip {
+            if h.rect.contains((ix, iy))
+                && let Some(ref t) = h.tooltip {
                     let cx = h.rect.loc.x + h.rect.size.w / 2;
                     return Some((t.clone(), cx, self.dock_origin.y));
                 }
-            }
         }
         None
     }
@@ -860,11 +859,9 @@ impl ShellUi {
                 args,
                 ..
             } = e
-            {
-                if *e_idx == idx {
+                && *e_idx == idx {
                     return Some(args.clone());
                 }
-            }
         }
         None
     }
@@ -1697,14 +1694,13 @@ fn draw_ripple_pixmap(t: f32, button: u32) -> Option<Pixmap> {
 
     let r_outer = 4.5 + 23.5 * ease;
     let fill_alpha = (60.0 * fade).round().clamp(0.0, 255.0) as u8;
-    if fill_alpha > 0 {
-        if let Some(path) = PathBuilder::from_circle(center, center, r_outer) {
+    if fill_alpha > 0
+        && let Some(path) = PathBuilder::from_circle(center, center, r_outer) {
             let mut paint = Paint::default();
             paint.set_color_rgba8(rgb[0], rgb[1], rgb[2], fill_alpha);
             paint.anti_alias = true;
             pixmap.fill_path(&path, &paint, FillRule::Winding, SkiaTransform::identity(), None);
         }
-    }
 
     let ring_alpha = (235.0 * fade).round().clamp(0.0, 255.0) as u8;
     stroke_circle(

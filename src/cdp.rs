@@ -868,28 +868,24 @@ async fn http_request_local(port: u16, method: &str, path: &str) -> Result<Strin
         }
         raw.extend_from_slice(&chunk[..n]);
 
-        if header_end.is_none() {
-            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        if header_end.is_none()
+            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                 header_end = Some(pos + 4);
                 let headers_str = String::from_utf8_lossy(&raw[..pos]);
                 for line in headers_str.lines() {
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            if let Ok(len) = v.trim().parse::<usize>() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                            && let Ok(len) = v.trim().parse::<usize>() {
                                 content_length = Some(len);
                             }
-                        }
-                    }
                 }
             }
-        }
 
-        if let (Some(hend), Some(clen)) = (header_end, content_length) {
-            if raw.len() >= hend + clen {
+        if let (Some(hend), Some(clen)) = (header_end, content_length)
+            && raw.len() >= hend + clen {
                 raw.truncate(hend + clen);
                 break;
             }
-        }
     }
 
     let split_pos = header_end.ok_or_else(|| "Malformed CDP HTTP response".to_string())?;
@@ -900,15 +896,14 @@ async fn http_request_local(port: u16, method: &str, path: &str) -> Result<Strin
 impl CdpClient {
     pub fn discover_port() -> u16 {
         let st = display_status();
-        if st.get("running").and_then(Value::as_bool) == Some(true) {
-            if let Some(metas) = st.get("meta").and_then(Value::as_array) {
+        if st.get("running").and_then(Value::as_bool) == Some(true)
+            && let Some(metas) = st.get("meta").and_then(Value::as_array) {
                 for m in metas.iter().rev() {
                     if let Some(p) = m.get("debug_port").and_then(Value::as_u64) {
                         return p as u16;
                     }
                 }
             }
-        }
         9222
     }
 
@@ -958,14 +953,13 @@ impl CdpClient {
         if pages.is_empty() {
             return Ok(targets.into_iter().next());
         }
-        if let Some(aid) = &self.active_target_id {
-            if let Some(found) = pages
+        if let Some(aid) = &self.active_target_id
+            && let Some(found) = pages
                 .iter()
                 .find(|p| p.get("id").and_then(Value::as_str) == Some(aid.as_str()))
             {
                 return Ok(Some((*found).clone()));
             }
-        }
         Ok(Some(pages[0].clone()))
     }
 
@@ -1162,11 +1156,9 @@ impl CdpClient {
             if let Ok(v) = self
                 .evaluate("document.readyState !== 'loading' && Boolean(document.body)", None)
                 .await
-            {
-                if v.as_bool() == Some(true) {
+                && v.as_bool() == Some(true) {
                     return;
                 }
-            }
             tokio::time::sleep(Duration::from_millis(90)).await;
         }
     }
@@ -1266,11 +1258,10 @@ impl CdpClient {
                 .unwrap_or("")
                 .to_lowercase();
 
-            if let Some(rl) = &r_lower {
-                if !el_role.contains(rl.as_str()) && el_tag != *rl {
+            if let Some(rl) = &r_lower
+                && !el_role.contains(rl.as_str()) && el_tag != *rl {
                     continue;
                 }
-            }
             if !q.is_empty() && !name.contains(&q) {
                 continue;
             }
@@ -1300,8 +1291,8 @@ impl CdpClient {
                 score += 20;
             }
 
-            if let Some(bbox) = el.get("bbox").and_then(Value::as_array) {
-                if bbox.len() == 4 {
+            if let Some(bbox) = el.get("bbox").and_then(Value::as_array)
+                && bbox.len() == 4 {
                     let w = bbox[2].as_i64().unwrap_or(0);
                     let h = bbox[3].as_i64().unwrap_or(0);
                     let area = w * h;
@@ -1311,7 +1302,6 @@ impl CdpClient {
                         score -= 20;
                     }
                 }
-            }
 
             scored.push((score, el));
         }

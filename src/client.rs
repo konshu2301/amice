@@ -76,11 +76,10 @@ pub fn ctl_send_ok(socket: Option<&str>, req: &Value, read_timeout_ms: u64) -> R
 pub fn state(socket: Option<&str>) -> Option<Value> {
     let socket = active_desk_socket(socket).ok()?;
     let path = runtime_dir().join("amice").join(format!("desk-{socket}.json"));
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(v) = serde_json::from_str(&raw) {
+    if let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(v) = serde_json::from_str(&raw) {
             return Some(v);
         }
-    }
     ctl_send_ok(Some(&socket), &json!({"op": "state"}), 300).ok()
 }
 
@@ -207,11 +206,10 @@ pub fn shell_elements(
                     obj.insert(opt_key.to_string(), v.clone());
                 }
             }
-            if include_colors {
-                if let Some(cols) = item.get("colors") {
+            if include_colors
+                && let Some(cols) = item.get("colors") {
                     obj.insert("colors".to_string(), cols.clone());
                 }
-            }
             Some(Value::Object(obj))
         })
         .collect();
@@ -226,11 +224,10 @@ pub fn shell_elements(
             out.insert(opt.to_string(), v.clone());
         }
     }
-    if include_colors {
-        if let Some(theme) = st.get("theme") {
+    if include_colors
+        && let Some(theme) = st.get("theme") {
             out.insert("layout_colors".to_string(), theme.clone());
         }
-    }
     out.insert("elements".to_string(), Value::Array(elements));
     Some(Value::Object(out))
 }

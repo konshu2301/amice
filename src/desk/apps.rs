@@ -34,11 +34,10 @@ pub fn assets_dir() -> PathBuf {
 }
 
 fn host_config_home() -> PathBuf {
-    if let Ok(p) = std::env::var("AMICE_HOST_CONFIG_HOME") {
-        if !p.is_empty() {
+    if let Ok(p) = std::env::var("AMICE_HOST_CONFIG_HOME")
+        && !p.is_empty() {
             return PathBuf::from(p);
         }
-    }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     PathBuf::from(home).join(".config")
 }
@@ -177,8 +176,8 @@ pub fn parse_desktop_file(file_path: &Path, desktops: &HashSet<String>) -> Optio
             in_entry = trimmed == "[Desktop Entry]";
             continue;
         }
-        if in_entry {
-            if let Some((k, v)) = trimmed.split_once('=') {
+        if in_entry
+            && let Some((k, v)) = trimmed.split_once('=') {
                 let k = k.trim();
                 if k.contains('[') {
                     continue;
@@ -186,7 +185,6 @@ pub fn parse_desktop_file(file_path: &Path, desktops: &HashSet<String>) -> Optio
                 data.entry(k.to_string())
                     .or_insert_with(|| v.trim().to_string());
             }
-        }
     }
 
     if data.get("Type").map(String::as_str).unwrap_or("Application") != "Application" {
@@ -444,11 +442,10 @@ fn resolve_wallpaper_with_host(host_wall: Option<&Path>) -> Option<PathBuf> {
             return Some(cand);
         }
     }
-    if let Some(hw) = host_wall {
-        if hw.is_file() {
+    if let Some(hw) = host_wall
+        && hw.is_file() {
             return Some(hw.to_path_buf());
         }
-    }
     for name in ["wallpaper.jpg", "wallpaper.jpeg", "wallpaper.png", "wallpaper_tahoe_blue.png"] {
         let bundled = assets_dir().join(name);
         if bundled.is_file() {
@@ -514,15 +511,13 @@ fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(b) = u8::from_str_radix(hex, 16) {
                     out.push(b);
                     i += 3;
                     continue;
                 }
-            }
-        }
         out.push(bytes[i]);
         i += 1;
     }
@@ -692,11 +687,10 @@ fn strip_runtime_suffixes(key: &str) -> &str {
         ".sh",
         ".py",
     ] {
-        if key.len() > suffix.len() {
-            if let Some(s) = key.strip_suffix(suffix) {
+        if key.len() > suffix.len()
+            && let Some(s) = key.strip_suffix(suffix) {
                 return s;
             }
-        }
     }
     key
 }
@@ -1058,11 +1052,10 @@ fn sync_xcursor_from_pixmap(pixmap: &Pixmap, hx: i32, hy: i32, svg_path: &Path) 
     let left_ptr = cursors_sub.join("left_ptr");
     let svg_mtime = fs::metadata(svg_path).and_then(|m| m.modified()).ok();
     let cur_mtime = fs::metadata(&left_ptr).and_then(|m| m.modified()).ok();
-    if let (Some(sm), Some(cm)) = (svg_mtime, cur_mtime) {
-        if cm >= sm {
+    if let (Some(sm), Some(cm)) = (svg_mtime, cur_mtime)
+        && cm >= sm {
             return;
         }
-    }
     let Some(bytes) = encode_xcursor_argb(pixmap, hx, hy) else {
         return;
     };

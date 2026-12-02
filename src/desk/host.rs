@@ -291,8 +291,8 @@ impl Dispatch<XdgSurface, ()> for HostWaylandState {
         if let xdg_surface::Event::Configure { serial } = event {
             xdg_surface.ack_configure(serial);
             state.configured = true;
-            if let Some((w, h)) = state.pending_configure_size.take() {
-                if w > 0 && h > 0 && (w != state.width || h != state.height) {
+            if let Some((w, h)) = state.pending_configure_size.take()
+                && w > 0 && h > 0 && (w != state.width || h != state.height) {
                     state.width = w;
                     state.height = h;
                     state.events.push(HostEvent::Resized {
@@ -300,7 +300,6 @@ impl Dispatch<XdgSurface, ()> for HostWaylandState {
                         height: h,
                     });
                 }
-            }
             state.events.push(HostEvent::Redraw);
         }
     }

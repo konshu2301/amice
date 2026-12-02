@@ -303,11 +303,10 @@ pub fn sample_element_color(frame: &RgbFrame, bbox: &[i32]) -> Option<Value> {
         .map(|(ex, ey)| sampled[ey * cw + ex])
         .collect();
     let border_clusters = cluster_pixels(&edge_pixels, 8, 20, 2);
-    if let Some(&(br_rgb, _)) = border_clusters.first() {
-        if color_dist_sq(br_rgb, bg_rgb) >= 22 * 22 {
+    if let Some(&(br_rgb, _)) = border_clusters.first()
+        && color_dist_sq(br_rgb, bg_rgb) >= 22 * 22 {
             out.insert("border".to_string(), json!(rgb_to_hex(br_rgb)));
         }
-    }
 
     Some(Value::Object(out))
 }
@@ -327,11 +326,10 @@ pub fn annotate_elements_and_layout(
     if let Some(Value::Object(cdp_map)) = cdp_layout {
         let mut merged = layout.as_object().cloned().unwrap_or_default();
         if let Some(css_bg) = cdp_map.get("background").and_then(Value::as_str) {
-            if let Some(px_bg) = merged.get("background").and_then(Value::as_str) {
-                if px_bg != css_bg {
+            if let Some(px_bg) = merged.get("background").and_then(Value::as_str)
+                && px_bg != css_bg {
                     merged.insert("rendered_background".to_string(), json!(px_bg));
                 }
-            }
             merged.insert("background".to_string(), json!(css_bg));
             merged.insert("css_background".to_string(), json!(css_bg));
         }
@@ -385,16 +383,14 @@ pub fn annotate_elements_and_layout(
                 if let Some(bg) = sampled.get("background") {
                     existing_colors.insert("background".to_string(), bg.clone());
                 }
-                if !existing_colors.contains_key("theme") {
-                    if let Some(th) = sampled.get("theme") {
+                if !existing_colors.contains_key("theme")
+                    && let Some(th) = sampled.get("theme") {
                         existing_colors.insert("theme".to_string(), th.clone());
                     }
-                }
-                if !existing_colors.contains_key("foreground") {
-                    if let Some(fg) = sampled.get("foreground") {
+                if !existing_colors.contains_key("foreground")
+                    && let Some(fg) = sampled.get("foreground") {
                         existing_colors.insert("foreground".to_string(), fg.clone());
                     }
-                }
             } else {
                 obj.insert("colors".to_string(), sampled);
             }

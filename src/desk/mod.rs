@@ -294,8 +294,8 @@ fn compose_elements(
         let ptr_x = state.pointer_loc.x.round() as i32;
         let ptr_y = state.pointer_loc.y.round() as i32;
 
-        if let Some(hud_alpha) = state.ptr_hud.poll_hud(&state.ui.fonts) {
-            if state.ptr_hud.hud_size.w > 0 && state.ptr_hud.hud_size.h > 0 {
+        if let Some(hud_alpha) = state.ptr_hud.poll_hud(&state.ui.fonts)
+            && state.ptr_hud.hud_size.w > 0 && state.ptr_hud.hud_size.h > 0 {
                 let badge_bottom = ptr_y - state.ptr_hud.hotspot.y + state.ptr_hud.cursor_size.h;
                 let hx = (ptr_x + 20).min(state.output_size().w - state.ptr_hud.hud_size.w - 8).max(4);
                 let hy = (badge_bottom + 4).min(state.output_size().h - state.ptr_hud.hud_size.h - 8).max(4);
@@ -311,7 +311,6 @@ fn compose_elements(
                     elements.push(DeskElement::Memory(elem));
                 }
             }
-        }
 
         let mut drew_client_cursor = false;
         if let CursorImageStatus::Surface(ref surf) = state.cursor_status {
@@ -335,8 +334,8 @@ fn compose_elements(
                 elements.extend(c_elems.into_iter().map(DeskElement::Surface));
             }
         }
-        if !drew_client_cursor {
-            if let Some(ref cbuf) = state.ptr_hud.cursor_buffer {
+        if !drew_client_cursor
+            && let Some(ref cbuf) = state.ptr_hud.cursor_buffer {
                 let cx = ptr_x - state.ptr_hud.hotspot.x;
                 let cy = ptr_y - state.ptr_hud.hotspot.y;
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
@@ -351,7 +350,6 @@ fn compose_elements(
                     elements.push(DeskElement::Memory(elem));
                 }
             }
-        }
 
         let half_ripple = (RIPPLE_SIZE as f64) * 0.5;
         let ripple_size = Size::from((RIPPLE_SIZE, RIPPLE_SIZE));
@@ -418,8 +416,8 @@ fn compose_elements(
             AsRenderElements::render_elements(win, renderer, render_loc, scale, 1.0);
         elements.extend(w_elems.into_iter().map(DeskElement::Surface));
 
-        if let Some(mw) = state.windows.iter().find(|m| &m.window == win) {
-            if mw.has_ssd && !mw.maximized && !mw.fullscreen {
+        if let Some(mw) = state.windows.iter().find(|m| &m.window == win)
+            && mw.has_ssd && !mw.maximized && !mw.fullscreen {
                 let (title, _) = DeskState::window_meta(mw);
                 let activated = state.active_win_id == Some(mw.id);
                 let ssd_buf = state.ssd.get_or_render(
@@ -450,7 +448,6 @@ fn compose_elements(
                     elements.push(DeskElement::Memory(elem));
                 }
             }
-        }
     }
 
     // 4. Layer-shell Bottom / Background layers
@@ -576,13 +573,12 @@ fn limit_allocator_retention() {
 /// DMA-BUFs on the same GPU as the compositor's GLES renderer (critical on dual-GPU hosts).
 fn renderer_render_node(egl_display: &EGLDisplay) -> Option<std::path::PathBuf> {
     if let Ok(dev) = EGLDevice::device_for_display(egl_display) {
-        if let Ok(path) = dev.render_device_path() {
-            if path.exists() {
+        if let Ok(path) = dev.render_device_path()
+            && path.exists() {
                 return Some(path);
             }
-        }
-        if let Ok(card_path) = dev.drm_device_path() {
-            if let Some(card_name) = card_path.file_name().and_then(|s| s.to_str()) {
+        if let Ok(card_path) = dev.drm_device_path()
+            && let Some(card_name) = card_path.file_name().and_then(|s| s.to_str()) {
                 let drm_dir = std::path::Path::new("/sys/class/drm")
                     .join(card_name)
                     .join("device/drm");
@@ -598,7 +594,6 @@ fn renderer_render_node(egl_display: &EGLDisplay) -> Option<std::path::PathBuf> 
                     }
                 }
             }
-        }
     }
 
     let mesa_only = apps::MESA_ONLY.load(Ordering::SeqCst);
@@ -850,8 +845,7 @@ pub fn run(argv: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             state.needs_redraw = true;
             if let Some(rgba) =
                 render_pass_capture(&mut backend, &mut state, phys_size, damage, &corner_cuts, false, true)?
-            {
-                if let Some(ref mut ctl_srv) = ctl {
+                && let Some(ref mut ctl_srv) = ctl {
                     let mut keep = Vec::new();
                     for pend in ctl_srv.pending_screenshots.drain(..) {
                         if !pend.include_cursor {
@@ -862,7 +856,6 @@ pub fn run(argv: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     ctl_srv.pending_screenshots = keep;
                 }
-            }
         }
 
         let want_ctl_cursor = ctl
@@ -872,13 +865,11 @@ pub fn run(argv: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             state.needs_redraw = true;
             if let Some(rgba) =
                 render_pass_capture(&mut backend, &mut state, phys_size, damage, &corner_cuts, true, true)?
-            {
-                if let Some(ref mut ctl_srv) = ctl {
+                && let Some(ref mut ctl_srv) = ctl {
                     for pend in ctl_srv.pending_screenshots.drain(..) {
                         ctl::write_screenshot_reply(pend, phys_size.w, phys_size.h, &rgba);
                     }
                 }
-            }
         }
 
         if !state.needs_redraw && state.ptr_hud.is_animating() && last_draw.elapsed().as_millis() >= 16 {

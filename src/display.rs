@@ -32,16 +32,15 @@ pub fn is_pid_alive(pid: i32) -> bool {
 }
 
 fn terminate_pid(pid: Option<i32>) {
-    if let Some(p) = pid {
-        if is_pid_alive(p) {
+    if let Some(p) = pid
+        && is_pid_alive(p) {
             let _ = signal::kill(Pid::from_raw(p), Signal::SIGTERM);
         }
-    }
 }
 
 fn terminate_pg(pid: Option<i32>) {
-    if let Some(p) = pid {
-        if is_pid_alive(p) {
+    if let Some(p) = pid
+        && is_pid_alive(p) {
             let pgid = Pid::from_raw(-p);
             let _ = signal::kill(pgid, Signal::SIGTERM);
             std::thread::sleep(Duration::from_millis(250));
@@ -49,7 +48,6 @@ fn terminate_pg(pid: Option<i32>) {
                 let _ = signal::kill(pgid, Signal::SIGKILL);
             }
         }
-    }
 }
 
 fn with_setsid(cmd: &mut Command) -> &mut Command {
@@ -84,11 +82,10 @@ fn spawn_helper_with_stdin(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("{name} spawn failed: {e}"))?;
-    if let Some(data) = stdin_data {
-        if let Some(mut sin) = child.stdin.take() {
+    if let Some(data) = stdin_data
+        && let Some(mut sin) = child.stdin.take() {
             let _ = sin.write_all(data);
         }
-    }
     std::thread::sleep(Duration::from_millis(settle_ms));
     match child.try_wait() {
         Ok(Some(st)) => Err(format!("{name} exited with {st}")),
@@ -137,8 +134,8 @@ fn session_env(
     env.extend(prepared.clone());
     env.entry("AMICE_ROOT".to_string())
         .or_insert_with(|| project_root().to_string_lossy().to_string());
-    if !env.contains_key("BROWSER") {
-        if let Some(script) = ensure_xdg_url_handlers(None) {
+    if !env.contains_key("BROWSER")
+        && let Some(script) = ensure_xdg_url_handlers(None) {
             if let Some(bin_dir) = script.parent() {
                 let cur_path = env.get("PATH").map(String::as_str);
                 env.insert(
@@ -148,7 +145,6 @@ fn session_env(
             }
             env.insert("BROWSER".to_string(), script.to_string_lossy().to_string());
         }
-    }
     env.insert("AMICE_HOST_DBUS_ADDRESS".to_string(), host_bus.to_string());
     if let Some(bus) = private_bus {
         env.insert("AMICE_PRIVATE_DBUS_ADDRESS".to_string(), bus.to_string());
@@ -189,11 +185,10 @@ fn cleanup_nested_sockets() {
     if let Ok(entries) = fs::read_dir(runtime_dir()) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(rest) = name.strip_prefix("wayland-") {
-                if rest.chars().next().is_some_and(|c| c.is_ascii_digit() && c != '0') {
+            if let Some(rest) = name.strip_prefix("wayland-")
+                && rest.chars().next().is_some_and(|c| c.is_ascii_digit() && c != '0') {
                     let _ = fs::remove_file(entry.path());
                 }
-            }
         }
     }
     if let Ok(entries) = fs::read_dir(runtime_dir().join("amice")) {
@@ -919,8 +914,8 @@ fn resolve_open_handler(url: &str, open_windows: &[Value]) -> Result<(String, St
     if let Some(browser) = browsers.into_iter().next() {
         return Ok((browser.command.clone(), entry_match_hint(browser)));
     }
-    if let Some(args) = resolve_desktop_entry("Web Browser") {
-        if let Some(bin) = args.into_iter().next() {
+    if let Some(args) = resolve_desktop_entry("Web Browser")
+        && let Some(bin) = args.into_iter().next() {
             let hint = std::path::Path::new(&bin)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -928,7 +923,6 @@ fn resolve_open_handler(url: &str, open_windows: &[Value]) -> Result<(String, St
                 .to_string();
             return Ok((bin, hint));
         }
-    }
     Err("No web browser installed to open URL".to_string())
 }
 
@@ -1037,8 +1031,8 @@ pub fn stop() -> Value {
     }
 
     let mut desk_pid = None;
-    if let Ok(raw) = fs::read_to_string(&sf) {
-        if let Ok(data) = serde_json::from_str::<Value>(&raw) {
+    if let Ok(raw) = fs::read_to_string(&sf)
+        && let Ok(data) = serde_json::from_str::<Value>(&raw) {
             let pid = |v: &Value| v.as_i64().map(|p| p as i32);
             desk_pid = pid(&data["pid"]);
             terminate_pg(desk_pid);
@@ -1053,7 +1047,6 @@ pub fn stop() -> Value {
                 }
             }
         }
-    }
 
     if let Some(p) = desk_pid.filter(|&p| p > 0) {
         for _ in 0..25 {

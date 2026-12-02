@@ -101,11 +101,10 @@ pub(super) fn format_window_line(w: &Value) -> String {
         let [x, y, bw, bh] = [0, 1, 2, 3].map(|k| b[k].as_i64().unwrap_or(0));
         let _ = write!(s, " · {x},{y} {bw}×{bh}");
     }
-    if w.get("debug_protocol").and_then(Value::as_str) == Some("cdp") {
-        if let Some(p) = w.get("debug_port").and_then(Value::as_u64) {
+    if w.get("debug_protocol").and_then(Value::as_str) == Some("cdp")
+        && let Some(p) = w.get("debug_port").and_then(Value::as_u64) {
             let _ = write!(s, " · cdp:{p}");
         }
-    }
     let mut flags = Vec::new();
     for (k, lbl) in [
         ("minimized", "minimized"),

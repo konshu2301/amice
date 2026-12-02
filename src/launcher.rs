@@ -308,8 +308,8 @@ fn unwrap_shell_script(mut path: PathBuf, snap_dir: Option<&Path>) -> PathBuf {
         for line in &lines {
             let trimmed = line.trim();
             let rest = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
-            if let Some((k, v_raw)) = rest.split_once('=') {
-                if !k.is_empty()
+            if let Some((k, v_raw)) = rest.split_once('=')
+                && !k.is_empty()
                     && k.chars()
                         .all(|c| c.is_ascii_alphanumeric() || c == '_')
                 {
@@ -319,7 +319,6 @@ fn unwrap_shell_script(mut path: PathBuf, snap_dir: Option<&Path>) -> PathBuf {
                         vars.insert(k.to_string(), sub);
                     }
                 }
-            }
         }
 
         let mut found: Option<String> = None;
@@ -530,14 +529,13 @@ pub fn resolve_profile_dir(app_name: &str, session_id: Option<&str>) -> PathBuf 
             if !has_profile_files(&p) {
                 continue;
             }
-            if let Some(pname) = p.file_name().and_then(|n| n.to_str()).map(|s| s.to_lowercase()) {
-                if pname == clean_name
+            if let Some(pname) = p.file_name().and_then(|n| n.to_str()).map(|s| s.to_lowercase())
+                && (pname == clean_name
                     || pname.starts_with(&format!("{clean_name}-"))
-                    || clean_name.starts_with(&format!("{pname}-"))
+                    || clean_name.starts_with(&format!("{pname}-")))
                 {
                     return p;
                 }
-            }
         }
     }
     let target = pdir.join(&target_name);
@@ -687,21 +685,18 @@ pub fn resolve_app_spec(exe_path: &str) -> AppSpec {
 }
 
 pub fn resolve_host_dbus_address(explicit: Option<&str>) -> String {
-    if let Some(e) = explicit {
-        if !e.is_empty() {
+    if let Some(e) = explicit
+        && !e.is_empty() {
             return e.to_string();
         }
-    }
-    if let Ok(h) = std::env::var("AMICE_HOST_DBUS_ADDRESS") {
-        if !h.is_empty() && !h.contains("/tmp/dbus-") {
+    if let Ok(h) = std::env::var("AMICE_HOST_DBUS_ADDRESS")
+        && !h.is_empty() && !h.contains("/tmp/dbus-") {
             return h;
         }
-    }
-    if let Ok(s) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
-        if !s.is_empty() && !s.contains("/tmp/dbus-") {
+    if let Ok(s) = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        && !s.is_empty() && !s.contains("/tmp/dbus-") {
             return s;
         }
-    }
     let uid = nix::unistd::getuid();
     format!("unix:path=/run/user/{uid}/bus")
 }
@@ -766,15 +761,14 @@ fn upsert_mimeapps(path: &Path, defaults: &[(&str, &str)]) {
             lines.push(raw_line.to_string());
             continue;
         }
-        if in_default {
-            if let Some((k, _)) = trimmed.split_once('=') {
+        if in_default
+            && let Some((k, _)) = trimmed.split_once('=') {
                 let key = k.trim();
                 if let Some(val) = remaining.remove(key) {
                     lines.push(format!("{key}={val}"));
                     continue;
                 }
             }
-        }
         lines.push(raw_line.to_string());
     }
     if in_default {
@@ -866,11 +860,10 @@ pub fn ensure_xdg_url_handlers(profile_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(pdir) = profile_dir {
         upsert_mimeapps(&pdir.join("config/mimeapps.list"), &defaults);
     }
-    if changed {
-        if let Some(upd) = find_in_path("update-desktop-database") {
+    if changed
+        && let Some(upd) = find_in_path("update-desktop-database") {
             let _ = std::process::Command::new(upd).arg(&apps_dir).output();
         }
-    }
     Some(open_script)
 }
 

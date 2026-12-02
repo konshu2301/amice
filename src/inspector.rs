@@ -170,9 +170,9 @@ impl UnifiedInspector {
         };
 
         // The window name did not match: find the accessibility app by name, then its window by pid.
-        if target_win.is_null() {
-            if let Some(app) = app_name.filter(|s| !s.is_empty()) {
-                if let Some(p) = application_pid(app, None).await {
+        if target_win.is_null()
+            && let Some(app) = app_name.filter(|s| !s.is_empty())
+                && let Some(p) = application_pid(app, None).await {
                     target_win = win_list
                         .iter()
                         .find(|w| pid_of(w) == Some(p))
@@ -180,8 +180,6 @@ impl UnifiedInspector {
                         .cloned()
                         .unwrap_or(Value::Null);
                 }
-            }
-        }
 
         let mut origin = [0i32, 0i32];
         let is_min = target_win
@@ -203,57 +201,47 @@ impl UnifiedInspector {
 
     async fn ensure_cdp_for_port(&self, port: u16) -> CdpClient {
         let mut guard = self.cdp.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            if existing.port == port {
+        if let Some(existing) = guard.as_ref()
+            && existing.port == port {
                 return existing.clone();
             }
-        }
         let client = CdpClient::new(Some(port));
         *guard = Some(client.clone());
         client
     }
 
     async fn resolve_cdp_port(&self, app_name: Option<&str>, target_win: Option<&Value>) -> Option<u16> {
-        if let Some(win) = target_win {
-            if win.get("debug_protocol").and_then(Value::as_str) == Some("cdp") {
-                if let Some(p) = win.get("debug_port").and_then(Value::as_u64) {
+        if let Some(win) = target_win
+            && win.get("debug_protocol").and_then(Value::as_str) == Some("cdp")
+                && let Some(p) = win.get("debug_port").and_then(Value::as_u64) {
                     return Some(p as u16);
                 }
-            }
-        }
-        if let Some(meta) = self.active_meta(app_name) {
-            if meta.get("debug_protocol").and_then(Value::as_str) == Some("cdp") {
-                if let Some(p) = meta.get("debug_port").and_then(Value::as_u64) {
+        if let Some(meta) = self.active_meta(app_name)
+            && meta.get("debug_protocol").and_then(Value::as_str) == Some("cdp")
+                && let Some(p) = meta.get("debug_port").and_then(Value::as_u64) {
                     return Some(p as u16);
                 }
-            }
-        }
         None
     }
 
     async fn get_any_cdp_client(&self) -> Option<CdpClient> {
         let snap = list_windows_async(None).await;
-        if snap.get("ok").and_then(Value::as_bool) == Some(true) {
-            if let Some(aw) = snap.get("active_window") {
-                if aw.get("debug_protocol").and_then(Value::as_str) == Some("cdp") {
-                    if let Some(p) = aw.get("debug_port").and_then(Value::as_u64) {
+        if snap.get("ok").and_then(Value::as_bool) == Some(true)
+            && let Some(aw) = snap.get("active_window")
+                && aw.get("debug_protocol").and_then(Value::as_str) == Some("cdp")
+                    && let Some(p) = aw.get("debug_port").and_then(Value::as_u64) {
                         return Some(self.ensure_cdp_for_port(p as u16).await);
                     }
-                }
-            }
-        }
         let st = display_status();
-        if st.get("running").and_then(Value::as_bool) == Some(true) {
-            if let Some(metas) = st.get("meta").and_then(Value::as_array) {
+        if st.get("running").and_then(Value::as_bool) == Some(true)
+            && let Some(metas) = st.get("meta").and_then(Value::as_array) {
                 for m in metas.iter().rev() {
-                    if m.get("debug_protocol").and_then(Value::as_str) == Some("cdp") {
-                        if let Some(p) = m.get("debug_port").and_then(Value::as_u64) {
+                    if m.get("debug_protocol").and_then(Value::as_str) == Some("cdp")
+                        && let Some(p) = m.get("debug_port").and_then(Value::as_u64) {
                             return Some(self.ensure_cdp_for_port(p as u16).await);
                         }
-                    }
                 }
             }
-        }
         None
     }
 
@@ -266,22 +254,18 @@ impl UnifiedInspector {
             let Some(obj) = item.as_object_mut() else {
                 continue;
             };
-            if let Some(bbox) = obj.get_mut("bbox").and_then(Value::as_array_mut) {
-                if bbox.len() == 4 {
-                    if let (Some(x), Some(y)) = (bbox[0].as_i64(), bbox[1].as_i64()) {
+            if let Some(bbox) = obj.get_mut("bbox").and_then(Value::as_array_mut)
+                && bbox.len() == 4
+                    && let (Some(x), Some(y)) = (bbox[0].as_i64(), bbox[1].as_i64()) {
                         bbox[0] = json!(x + ox as i64);
                         bbox[1] = json!(y + oy as i64);
                     }
-                }
-            }
-            if let Some(center) = obj.get_mut("center").and_then(Value::as_array_mut) {
-                if center.len() == 2 {
-                    if let (Some(cx), Some(cy)) = (center[0].as_i64(), center[1].as_i64()) {
+            if let Some(center) = obj.get_mut("center").and_then(Value::as_array_mut)
+                && center.len() == 2
+                    && let (Some(cx), Some(cy)) = (center[0].as_i64(), center[1].as_i64()) {
                         center[0] = json!(cx + ox as i64);
                         center[1] = json!(cy + oy as i64);
                     }
-                }
-            }
         }
     }
 
@@ -326,11 +310,10 @@ impl UnifiedInspector {
         let ctx = self.resolve_window_context(app_name).await;
         let win = ctx.get("window").cloned().unwrap_or(Value::Null);
         let asks_shell = app_name.is_none_or(|a| matches!(a, "" | "shell" | "amice" | "desktop"));
-        if win.is_null() && asks_shell {
-            if let Some(res) = crate::client::shell_elements(query, role, in_viewport_only, include_colors) {
+        if win.is_null() && asks_shell
+            && let Some(res) = crate::client::shell_elements(query, role, in_viewport_only, include_colors) {
                 return res;
             }
-        }
         let active_window = ctx.get("active_window").cloned().unwrap_or(Value::Null);
         let eff_app = ctx
             .get("effective_app")
@@ -442,11 +425,10 @@ impl UnifiedInspector {
                 sock.as_deref(),
                 cdp_layout.as_ref(),
             );
-            if win.get("occluded").and_then(Value::as_bool) == Some(true) {
-                if let Some(obj) = layout.as_object_mut() {
+            if win.get("occluded").and_then(Value::as_bool) == Some(true)
+                && let Some(obj) = layout.as_object_mut() {
                     obj.insert("occluded".to_string(), json!(true));
                 }
-            }
             out.insert("layout_colors".to_string(), layout);
         }
 
@@ -528,15 +510,14 @@ impl UnifiedInspector {
             .filter(|a| a.len() == 2)
             .map(|a| [0, 1].map(|i| a[i].as_i64().unwrap_or(0) as i32))
             .unwrap_or([0, 0]);
-        if size == [0, 0] {
-            if let Some(st) = crate::client::state(None) {
+        if size == [0, 0]
+            && let Some(st) = crate::client::state(None) {
                 let w = st["output"]["width"].as_i64().unwrap_or(0) as i32;
                 let h = st["output"]["height"].as_i64().unwrap_or(0) as i32;
                 if w > 0 && h > 0 {
                     size = [w, h];
                 }
             }
-        }
         Ok(Snapshot::from_items_with_layout(
             &items,
             &label,

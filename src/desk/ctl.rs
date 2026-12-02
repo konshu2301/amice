@@ -485,7 +485,7 @@ fn prepare_png_rgba(
     let mut cropped = Vec::with_capacity(cw * ch * 4);
     for row in cy..(cy + ch) {
         let start = row * src_stride + cx * 4;
-        for px in rgba[start..start + cw * 4].chunks_exact(4) {
+        for px in rgba[start..start + cw * 4].as_chunks::<4>().0 {
             let a = px[3];
             cropped.push(unpremul(px[0], a));
             cropped.push(unpremul(px[1], a));

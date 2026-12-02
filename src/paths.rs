@@ -12,19 +12,16 @@ pub fn project_root() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         // bin/amice -> project root
         if let Some(parent) = exe.parent() {
-            if parent.file_name().is_some_and(|n| n == "bin") {
-                if let Some(root) = parent.parent() {
-                    if root.join("assets").is_dir() {
+            if parent.file_name().is_some_and(|n| n == "bin")
+                && let Some(root) = parent.parent()
+                    && root.join("assets").is_dir() {
                         return root.to_path_buf();
                     }
-                }
-            }
             // target/release/amice -> project root
-            if let Some(root) = parent.parent().and_then(|target| target.parent()) {
-                if root.join("assets").is_dir() {
+            if let Some(root) = parent.parent().and_then(|target| target.parent())
+                && root.join("assets").is_dir() {
                     return root.to_path_buf();
                 }
-            }
         }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
@@ -82,11 +79,10 @@ pub fn dock_config_file() -> PathBuf {
 }
 
 pub fn runtime_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !dir.is_empty() {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
+        && !dir.is_empty() {
             return PathBuf::from(dir);
         }
-    }
     let uid = nix::unistd::getuid();
     PathBuf::from(format!("/run/user/{uid}"))
 }

@@ -457,11 +457,10 @@ impl Snapshot {
                 end: 0,
                 ind: 0,
             });
-            if let Some(d) = item_depth {
-                if NATIVE_CONTAINER_ROLES.contains(&role.as_str()) {
+            if let Some(d) = item_depth
+                && NATIVE_CONTAINER_ROLES.contains(&role.as_str()) {
                     stack.push((d, node_idx));
                 }
-            }
         }
         let mut snap = Snapshot {
             app: app.to_string(),
@@ -550,11 +549,10 @@ impl Snapshot {
             if n.children.len() < 2 {
                 return false;
             }
-            if let Some(p) = n.parent {
-                if matches!(self.nodes[p].role.as_str(), "navigation" | "menu" | "menubar") {
+            if let Some(p) = n.parent
+                && matches!(self.nodes[p].role.as_str(), "navigation" | "menu" | "menubar") {
                     return false;
                 }
-            }
         }
         true
     }
@@ -969,11 +967,10 @@ impl Snapshot {
     /// Resolve `e34`, a landmark/heading name, or any element name to a node.
     fn resolve(&self, s: &str) -> Option<(usize, Vec<usize>)> {
         // `e34` is a ref. A bare number such as "2024" is a section name first (years, "404"...).
-        if s.trim().starts_with(['e', 'E']) {
-            if let Some(&i) = parse_ref(s).and_then(|r| self.by_ref.get(&r)) {
+        if s.trim().starts_with(['e', 'E'])
+            && let Some(&i) = parse_ref(s).and_then(|r| self.by_ref.get(&r)) {
                 return Some((i, Vec::new()));
             }
-        }
         let q = s.trim().to_lowercase();
         if q.is_empty() {
             return None;
@@ -1255,11 +1252,10 @@ impl Snapshot {
                     let rs: Vec<String> = also_refs.iter().map(|r| format!("e{r}")).collect();
                     let _ = write!(out, " (also {})", rs.join(","));
                 }
-            } else if sibling_dup {
-                if let Some(hint) = self.prev_sibling_hint(i) {
+            } else if sibling_dup
+                && let Some(hint) = self.prev_sibling_hint(i) {
                     let _ = write!(out, " (after \"{hint}\")");
                 }
-            }
             out.push_str(&self.context_suffix(i));
         }
         if end < total {

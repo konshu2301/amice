@@ -55,13 +55,11 @@ fn active_socket() -> Option<String> {
 
 fn load_dock_config() -> Vec<DesktopEntry> {
     let cfg = dock_config_file();
-    if cfg.exists() {
-        if let Ok(raw) = fs::read_to_string(&cfg) {
-            if let Ok(parsed) = serde_json::from_str::<Vec<DesktopEntry>>(&raw) {
+    if cfg.exists()
+        && let Ok(raw) = fs::read_to_string(&cfg)
+            && let Ok(parsed) = serde_json::from_str::<Vec<DesktopEntry>>(&raw) {
                 return parsed;
             }
-        }
-    }
     Vec::new()
 }
 
@@ -699,7 +697,7 @@ impl AmiceServer {
     }
 
     async fn do_start(&self, command: &str) -> String {
-        let cmd = parse_command(&command);
+        let cmd = parse_command(command);
         let res = display_start_inner(Some(cmd), None);
         if res.get("ok").and_then(Value::as_bool) != Some(true) {
             let err = res.get("error").and_then(Value::as_str).unwrap_or("start failed");
@@ -729,7 +727,7 @@ impl AmiceServer {
     }
 
     async fn do_control(&self, action: &str) -> String {
-        let act = normalize_control_action(&action);
+        let act = normalize_control_action(action);
         if act == "invalid" {
             return format!(
                 "error: unknown control action '{}' · use status, start, stop, take, or release",
@@ -742,7 +740,7 @@ impl AmiceServer {
     async fn do_launch(&self, command: &str) -> String {
         self.mark_snap_dirty();
         crate::client::engage_agent_control();
-        self.launch_and_wait(&command).await
+        self.launch_and_wait(command).await
     }
 
     async fn do_window(&self, action: &str, window: &str) -> String {
@@ -1021,21 +1019,19 @@ impl AmiceServer {
                 let sz = meta["size"].as_u64().unwrap_or(0);
                 let p = meta["path"].as_str().unwrap_or("");
                 let mut txt = format!("screenshot {w}×{h} ({sz} B) → {p}");
-                if let (Some(dw), Some(dh)) = (meta["display_width"].as_i64(), meta["display_height"].as_i64()) {
-                    if dw as u64 != w || dh as u64 != h {
+                if let (Some(dw), Some(dh)) = (meta["display_width"].as_i64(), meta["display_height"].as_i64())
+                    && (dw as u64 != w || dh as u64 != h) {
                         let _ = write!(txt, " · click coords use {dw}×{dh}");
                     }
-                }
                 if let Some(note) = extra.note() {
                     txt.push('\n');
                     txt.push_str(&note);
                 }
                 let mut blocks = vec![ContentBlock::text(txt)];
-                if args.inline_image {
-                    if let Ok(bytes) = fs::read(&target_path) {
+                if args.inline_image
+                    && let Ok(bytes) = fs::read(&target_path) {
                         blocks.push(ContentBlock::image(B64.encode(bytes), "image/png"));
                     }
-                }
                 CallToolResult::success(blocks)
             }
             Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("error: screenshot failed: {e}"))]),

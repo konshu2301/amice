@@ -129,35 +129,48 @@ fn install_connector_and_config() -> Result<Value, String> {
         root.display(),
         target_exec.display()
     );
-    fs::write(&connector, script).map_err(|e| format!("connector write failed: {e}"))?;
-    fs::set_permissions(&connector, fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("chmod failed: {e}"))?;
-
     let cfg_path = PathBuf::from(&home).join(".gemini/config/mcp_config.json");
     if let Some(par) = cfg_path.parent() {
         fs::create_dir_all(par).map_err(|e| format!("mkdir failed: {e}"))?;
     }
-    let mut cfg: Value = fs::read_to_string(&cfg_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({}));
+    // Never treat an unreadable or unparseable config as empty: that would erase the
+    // user's other MCP servers. Fail before touching anything instead.
+    let mut cfg: Value = match fs::read_to_string(&cfg_path) {
+        Ok(s) if s.trim().is_empty() => json!({}),
+        Ok(s) => serde_json::from_str(&s).map_err(|e| {
+            format!(
+                "{} is not valid JSON ({e}); fix it first, nothing was changed",
+                cfg_path.display()
+            )
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(format!("cannot read {}: {e}", cfg_path.display())),
+    };
 
     let servers = cfg
         .as_object_mut()
         .ok_or_else(|| "Invalid mcp_config.json object".to_string())?
         .entry("mcpServers")
         .or_insert_with(|| json!({}));
-    if let Some(map) = servers.as_object_mut() {
-        map.insert(
-            "amice".to_string(),
-            json!({
-                "command": connector.to_string_lossy().to_string(),
-                "disabled": false,
-            }),
-        );
-    }
+    let map = servers
+        .as_object_mut()
+        .ok_or_else(|| "\"mcpServers\" in mcp_config.json is not an object".to_string())?;
+    map.insert(
+        "amice".to_string(),
+        json!({
+            "command": connector.to_string_lossy().to_string(),
+            "disabled": false,
+        }),
+    );
     let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    fs::write(&cfg_path, format!("{text}\n")).map_err(|e| format!("config write failed: {e}"))?;
+
+    // Config is validated: now write the connector, then the config atomically.
+    fs::write(&connector, script).map_err(|e| format!("connector write failed: {e}"))?;
+    fs::set_permissions(&connector, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod failed: {e}"))?;
+    let tmp = cfg_path.with_extension("json.tmp");
+    fs::write(&tmp, format!("{text}\n")).map_err(|e| format!("config write failed: {e}"))?;
+    fs::rename(&tmp, &cfg_path).map_err(|e| format!("config replace failed: {e}"))?;
 
     Ok(json!({
         "ok": true,

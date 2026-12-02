@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-02
+
+### Added
+- **Hierarchical Parent-Opener Clicking (`src/cdp.rs`, `src/inspector.rs`, `src/mcp_server.rs`)**: Automatically resolve and click parent opener chains (`<details>`, `aria-controls`, `aria-labelledby`) when a target ref is collapsed, then click the revealed element.
+
+### Fixed
+- **Cross-Page Refs, Shadow DOM & Same-Origin Iframes (`src/cdp.rs`, `src/inspector.rs`, `src/mcp_server.rs`)**: Persist monotonic `ref_floor` across MCP restarts, block clicks on `[covered]` elements with overlay details, and pierce Shadow DOM and same-origin `<iframe>` boundaries for traversal, coordinates, and hit-testing.
+
 ## [0.4.5] - 2026-12-02
 
 ### Fixed

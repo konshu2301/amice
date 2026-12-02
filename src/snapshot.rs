@@ -343,6 +343,9 @@ impl Snapshot {
         // Stack of (atspi_depth, node_idx) for structural containers so native menus/toolbars group cleanly.
         let mut stack: Vec<(u64, usize)> = Vec::new();
         let mut has_colors = layout.is_some();
+        // Name of the last kept actionable item; a plain label right after it with the same
+        // name is the widget's own caption (GTK buttons) and is dropped as duplicate noise.
+        let mut last_named: Option<String> = None;
 
         for (idx, it) in items.iter().enumerate() {
             let raw_role = it.get("role").and_then(Value::as_str).unwrap_or("");
@@ -350,6 +353,14 @@ impl Snapshot {
             let plain = PLAIN_NATIVE_ROLES.contains(&raw_role.to_lowercase().as_str());
             if name.is_empty() && plain {
                 continue;
+            }
+            if plain {
+                if last_named.as_deref() == Some(name.as_str()) {
+                    continue;
+                }
+                last_named = None;
+            } else {
+                last_named = Some(name.clone());
             }
             let role = normalize_native_role(raw_role);
             let item_depth = it.get("depth").and_then(Value::as_u64);
@@ -1190,7 +1201,7 @@ impl Snapshot {
 
         let what = if q.is_empty() { role_q.clone() } else { clip(text, 40) };
         if entries.is_empty() {
-            return format!("find \"{what}\" · 0 matches");
+            return format!("find \"{what}\" · 0 matches · try a shorter text, role=…, or in=\"outline\"");
         }
         let total = entries.len();
         let start = skip.min(total);
@@ -1707,6 +1718,20 @@ mod tests {
         let items = vec![json!({"id": 0, "role": "text", "name": "Search", "center": [50, 20], "states": ["FOCUSED"]})];
         let ns = Snapshot::from_items(&items, "shell", "", "", [1280, 720]);
         assert!(ns.render_default(40, 0).contains("text \"Search\" e0 [focused]"));
+    }
+
+    #[test]
+    fn native_label_duplicating_button_name_is_dropped() {
+        let items = vec![
+            json!({"id": 0, "role": "push button", "name": "7", "center": [10, 10]}),
+            json!({"id": 1, "role": "label", "name": "7", "center": [10, 10]}),
+            json!({"id": 2, "role": "label", "name": "Result", "center": [30, 10]}),
+            json!({"id": 3, "role": "label", "name": "Result", "center": [30, 10]}),
+        ];
+        let s = Snapshot::from_items(&items, "calc", "", "Calc", [400, 300]);
+        let out = s.render_default(40, 0);
+        assert_eq!(out.matches("\"7\"").count(), 1, "{out}");
+        assert_eq!(out.matches("\"Result\"").count(), 2, "{out}");
     }
 
     #[test]

@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+- `display_act` steps: `at:[x,y]`, `to:[x,y]`, `scroll:[dx,dy]` replace `x/y/x2/y2/dx/dy` in the schema (old flat fields, `close` and `steps` are still accepted but hidden). Tool and instruction text no longer repeats field descriptions.
+
+- Native trees drop a label that only repeats its button's name (Calculator: 62 → 41 elements). `display_elements` is marked read-only. Zero-match `find` and app searches now give a hint.
+
+- Errors now set MCP `isError`. Unknown parameters are reported as an `ignored: …` line instead of silently dropped (top level and per `display_act` step).
+- `display_apps`: compact `name · id` lines, pinned first (`*`), `skip=` paging with a `… N more` hint, `detail="full"` for exec/description/categories.
+
 ### Added
 - **Ref-Based Screen Snapshots (`src/snapshot.rs`, `src/cdp.rs`, `src/inspector.rs`)**: A hierarchical window tree with stable refs (`e34`), built from the browser DOM when CDP is available and from the AT-SPI/shell tree otherwise. Views: default, `outline`, `map`, `screen`, section/ref scope, `find`/`role`, and `changes` (diff). The CLI gained `amice look`.
 - **Action Replies Report What Changed (`src/mcp_server.rs`)**: Clicks, key presses, scrolls, tab changes, window actions and launches return a screen diff or the resulting screen state, so the model does not need a second look call.

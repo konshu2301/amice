@@ -545,10 +545,6 @@ pub fn resolve_profile_dir(app_name: &str, session_id: Option<&str>) -> PathBuf 
     target
 }
 
-pub fn get_installed_applications(force_refresh: bool) -> Vec<DesktopEntry> {
-    search_applications("", "", 2000, force_refresh)
-}
-
 pub fn search_applications(
     query: &str,
     category: &str,

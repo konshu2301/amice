@@ -24,27 +24,26 @@ use crate::display::{
     status as display_status, stop as display_stop_inner,
 };
 use crate::inspector::{RefPoint, UnifiedInspector};
-use crate::launcher::{DesktopEntry, get_installed_applications, search_applications};
+use crate::launcher::{DesktopEntry, search_applications};
 use crate::paths::{dock_config_file, get_version, logs_dir};
 use crate::snapshot::{self, Snapshot};
 use crate::wm::{list_windows_async, window_action_async};
 
 mod args;
 mod format;
+mod reply;
 
 use self::args::*;
 use self::format::*;
+use self::reply::{Extra, Reply};
 
 const AMICE_INSTRUCTIONS: &str = r#"amice controls a nested Wayland desktop (amice-desk): sandboxed apps, AT-SPI inspection, browser CDP.
 
 1. Launch: display_apps(action="launch", query="calculator") starts the display and returns the window's screen tree with refs (eN). Find apps with display_apps(query="browser").
-2. Look: display_elements() = on-screen tree + page map with stable refs (eN). Scope with in='outline'|'map'|'screen'|'all'|'<section/eN>'; find='text', role='link', ref='eN'; text=true for prose; detail='colors'|'coords'|'colors,coords'; changes=true for a diff. No elements (canvas/custom UI)? Use display_screenshot + coordinates.
-3. Act: display_act(steps=[{"action":"click","ref":"e34"},{"action":"set_text","ref":"e6","text":"...","submit":true}]). Actions: click, double_click, type, set_text, key, scroll, move, drag, stroke, clicks, down, up, wait. Target by ref (preferred), name, or x/y. Replies report UI changes; a failed step stops the rest.
+2. Look: display_elements() returns the tree with stable refs (eN); narrow with in/find/role/ref. No elements (canvas/custom UI)? Use display_screenshot + coordinates (omit max_width for 1:1).
+3. Act: display_act(steps=[{"action":"click","ref":"e34"},{"action":"set_text","ref":"e6","text":"...","submit":true}]). Replies report UI changes; a failed step stops the rest.
 4. Browsers: display_tabs(action="navigate", url="https://...") on Chromium/Brave; elsewhere key ctrl+l, type the URL, key Return.
-5. Screenshots: crop=[x,y,w,h] / max_width=640 (omit max_width for 1:1 coordinates).
-6. Windows: display_windows(action="list"|"status"|"debug"|"focus"|"minimize"|"close"...). Session: display_session(action="status"|"start"|"stop"|"take"|"release"); finish with "release".
-
-Input actions auto-acquire agent control."#;
+5. Input actions auto-acquire agent control; finish with display_session(action="release")."#;
 
 fn active_socket() -> Option<String> {
     let st = display_status();
@@ -444,23 +443,31 @@ impl AmiceServer {
         text
     }
 
-    async fn run_search_inner(&self, query: &str, category: &str, limit: usize) -> String {
-        let all_apps = get_installed_applications(false);
-        let matches = search_applications(query, category, limit.clamp(1, 200), false);
-        let mut out = if query.trim().is_empty() && category.trim().is_empty() {
-            format!("apps · {} of {} installed", matches.len(), all_apps.len())
+    async fn run_search_inner(&self, query: &str, category: &str, limit: usize, skip: usize, full: bool) -> String {
+        let unfiltered = query.trim().is_empty() && category.trim().is_empty();
+        let pinned: HashSet<String> = if unfiltered {
+            load_dock_config().into_iter().map(|a| a.id).collect()
         } else {
-            format!(
-                "search \"{}\" · {} match{} (of {} installed)",
-                query,
-                matches.len(),
-                if matches.len() == 1 { "" } else { "es" },
-                all_apps.len()
-            )
+            HashSet::new()
         };
-        for m in &matches {
+        let (page, total) = page_apps(search_applications(query, category, 200, false), &pinned, skip, limit);
+        let mut out = if unfiltered {
+            format!("apps · {}-{} of {} (* = pinned)", (skip + 1).min(total), skip + page.len(), total)
+        } else {
+            let hint = if total == 0 { " · try a shorter query or category=…" } else { "" };
+            format!("search \"{query}\" · {total} match{}{hint}", if total == 1 { "" } else { "es" })
+        };
+        for m in &page {
             out.push('\n');
-            out.push_str(&format_app_line(m));
+            if full {
+                out.push_str(&format_app_line(m));
+            } else {
+                out.push_str(&format_app_compact(m, pinned.contains(&m.id)));
+            }
+        }
+        let shown = skip + page.len();
+        if shown < total {
+            let _ = write!(out, "\n… {} more · skip={shown}", total - shown);
         }
         out
     }
@@ -491,10 +498,10 @@ impl AmiceServer {
                 )
                 .await
             }
-            "click" => pointer_click_with(btn, step.x, step.y, glide, Some(sock))
-                .map(|()| format!("clicked {btn}{}", at(step.x, step.y))),
-            "double_click" => pointer_double_click(step.x, step.y, Some(sock))
-                .map(|()| format!("double-clicked{}", at(step.x, step.y))),
+            "click" => pointer_click_with(btn, step.px(), step.py(), glide, Some(sock))
+                .map(|()| format!("clicked {btn}{}", at(step.px(), step.py()))),
+            "double_click" => pointer_double_click(step.px(), step.py(), Some(sock))
+                .map(|()| format!("double-clicked{}", at(step.px(), step.py()))),
             "type" => {
                 if text.is_empty() {
                     return Err("empty text · provide text to type".to_string());
@@ -518,8 +525,8 @@ impl AmiceServer {
                     .map_err(|e| format!("{e} · use keys like 'Return', 'Escape', 'Tab', 'BackSpace', 'Up', 'Down', or 'ctrl+c'"))
             }
             "scroll" => {
-                let dx = step.dx.unwrap_or(0);
-                let dy = step.dy.unwrap_or(if dx == 0 { 10 } else { 0 });
+                let dx = step.sdx().unwrap_or(0);
+                let dy = step.sdy().unwrap_or(if dx == 0 { 10 } else { 0 });
                 pointer_scroll(dy, dx, Some(sock)).map(|()| {
                     if dx != 0 {
                         format!("scrolled dy={dy} dx={dx}")
@@ -529,17 +536,17 @@ impl AmiceServer {
                 })
             }
             "move" => {
-                let (Some(x), Some(y)) = (step.x, step.y) else {
+                let (Some(x), Some(y)) = (step.px(), step.py()) else {
                     return Err("move needs x and y".to_string());
                 };
                 pointer_move_with(x, y, glide, Some(sock)).map(|()| format!("moved @({x},{y})"))
             }
-            "down" => pointer_button(btn, true, step.x, step.y, glide, Some(sock))
-                .map(|()| format!("{btn} down{}", at(step.x, step.y))),
-            "up" => pointer_button(btn, false, step.x, step.y, glide, Some(sock))
-                .map(|()| format!("{btn} up{}", at(step.x, step.y))),
+            "down" => pointer_button(btn, true, step.px(), step.py(), glide, Some(sock))
+                .map(|()| format!("{btn} down{}", at(step.px(), step.py()))),
+            "up" => pointer_button(btn, false, step.px(), step.py(), glide, Some(sock))
+                .map(|()| format!("{btn} up{}", at(step.px(), step.py()))),
             "drag" => {
-                let (Some(x1), Some(y1), Some(x2), Some(y2)) = (step.x, step.y, step.x2, step.y2) else {
+                let (Some(x1), Some(y1), Some(x2), Some(y2)) = (step.px(), step.py(), step.tx(), step.ty()) else {
                     return Err("drag needs x, y, x2, y2".to_string());
                 };
                 pointer_drag(btn, x1, y1, x2, y2, step.steps.unwrap_or(10), glide, Some(sock))
@@ -717,10 +724,14 @@ impl AmiceServer {
             _ if target.is_empty() => "error: unpin needs query=<app name>".to_string(),
             _ => {
                 let tgt = target.to_lowercase();
+                let before = items.len();
                 let kept: Vec<DesktopEntry> = items
                     .into_iter()
                     .filter(|it| it.name.to_lowercase() != tgt && it.id.to_lowercase() != tgt)
                     .collect();
+                if kept.len() == before {
+                    return format!("error: \"{target}\" is not pinned · see display_apps(action=\"dock\")");
+                }
                 if let Ok(text) = serde_json::to_string_pretty(&kept) {
                     let _ = fs::write(&cfg_path, text);
                 }
@@ -732,8 +743,13 @@ impl AmiceServer {
 
 #[tool_router]
 impl AmiceServer {
-    #[tool(description = "Display session. action: status (default) | start (command = app to open; empty = Desktop Shell) | stop (closes ALL apps) | take (lock input to the agent) | release (return control to the user).")]
-    async fn display_session(&self, Parameters(a): Parameters<SessionArgs>) -> String {
+    #[tool(description = "Display session lifecycle and input control.")]
+    async fn display_session(&self, Parameters(mut a): Parameters<SessionArgs>) -> Reply {
+        let extra = std::mem::take(&mut a.extra);
+        Reply::from(self.display_session_impl(a).await).with_ignored(&extra)
+    }
+
+    async fn display_session_impl(&self, a: SessionArgs) -> String {
         match a.action.trim().to_ascii_lowercase().as_str() {
             "" | "status" => self.do_status().await,
             "start" => self.do_start(&a.command).await,
@@ -742,8 +758,13 @@ impl AmiceServer {
         }
     }
 
-    #[tool(description = "Windows and display state. action: list (default) | status | debug | focus | minimize | unminimize | maximize | unmaximize | restore | fullscreen | unfullscreen | close | minimize_all. window = id or title/app substring (default: active). Window actions report the updated screen.")]
-    async fn display_windows(&self, Parameters(a): Parameters<WindowsArgs>) -> String {
+    #[tool(description = "Windows and display state. Window actions report the updated screen.")]
+    async fn display_windows(&self, Parameters(mut a): Parameters<WindowsArgs>) -> Reply {
+        let extra = std::mem::take(&mut a.extra);
+        Reply::from(self.display_windows_impl(a).await).with_ignored(&extra)
+    }
+
+    async fn display_windows_impl(&self, a: WindowsArgs) -> String {
         match a.action.trim().to_ascii_lowercase().as_str() {
             "" | "list" => self.do_windows().await,
             "status" => self.do_status().await,
@@ -752,11 +773,23 @@ impl AmiceServer {
         }
     }
 
-    #[tool(description = "Apps. action: search (default; empty query lists installed apps) | launch (query = name, id or command; starts the display, waits for the window, returns its screen tree) | dock (pinned + running) | pin | unpin (query = app).")]
-    async fn display_apps(&self, Parameters(a): Parameters<AppsArgs>) -> String {
+    #[tool(description = "Find and launch apps, manage the dock. launch starts the display, waits for the window and returns its screen tree.")]
+    async fn display_apps(&self, Parameters(mut a): Parameters<AppsArgs>) -> Reply {
+        let extra = std::mem::take(&mut a.extra);
+        Reply::from(self.display_apps_impl(a).await).with_ignored(&extra)
+    }
+
+    async fn display_apps_impl(&self, a: AppsArgs) -> String {
         match a.action.trim().to_ascii_lowercase().as_str() {
             "" | "search" | "list" => {
-                self.run_search_inner(&a.query, &a.category, if a.limit == 0 { 15 } else { a.limit }).await
+                self.run_search_inner(
+                    &a.query,
+                    &a.category,
+                    if a.limit == 0 { 15 } else { a.limit },
+                    a.skip,
+                    a.detail.eq_ignore_ascii_case("full"),
+                )
+                .await
             }
             "launch" | "open" | "run" => self.do_launch(&a.query).await,
             "dock" => self.do_dock("list", "").await,
@@ -766,13 +799,20 @@ impl AmiceServer {
         }
     }
 
-    #[tool(description = "Read the active window as a compact indented tree with stable refs (eN). No args: screen + page map. in='screen'|'outline'|'map' (8/section)|'all'|'<section/eN>' zooms; find='text' or role='...' searches the whole page with paths; ref='eN' inspects one element + neighbours; text=true includes prose; detail='colors'|'coords'|'colors,coords' adds palette + hex colors and/or @(x,y) w×h; changes=true diffs since last read. Lines: role \"name\" eN [↓/↑ off-screen] [=\"val\"] [states] [(k)]. Act via display_act(steps=[{action:'click',ref:'eN'}]).")]
-    async fn display_elements(&self, Parameters(a): Parameters<DisplayElementsArgs>) -> String {
+    #[tool(annotations(read_only_hint = true), description = "Read the active window as a compact tree with stable refs (eN); no args = screen + page map. Lines: role \"name\" eN [↓/↑ off-screen] [=\"val\"] [states] [(k)]. Act via display_act.")]
+    async fn display_elements(&self, Parameters(mut a): Parameters<DisplayElementsArgs>) -> Reply {
+        let extra = std::mem::take(&mut a.extra);
+        Reply::from(self.display_elements_impl(a).await).with_ignored(&extra)
+    }
+
+    async fn display_elements_impl(&self, a: DisplayElementsArgs) -> String {
         if active_socket().is_none() {
             return not_running_text("display_elements");
         }
-        let want_colors = a.detail.to_ascii_lowercase().contains("color");
-        let want_coords = a.detail.to_ascii_lowercase().contains("coord");
+        let (want_colors, want_coords) = match parse_detail(&a.detail) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
         let req_app = a.app.trim();
         let app = (!req_app.is_empty()).then_some(req_app);
         let scope_low = a.scope.trim().to_lowercase();
@@ -835,8 +875,14 @@ impl AmiceServer {
         s.render_default(if lim == 0 { 80 } else { lim }, a.skip)
     }
 
-    #[tool(description = "Run input steps in order, then report what changed on screen. Actions: click, double_click, type, set_text, key, scroll, move, drag, stroke, clicks, down, up, wait. Target by ref (from display_elements), name, or x/y. A failed step stops the rest.")]
-    async fn display_act(&self, Parameters(args): Parameters<ActArgs>) -> String {
+    #[tool(description = "Run input steps in order, then report what changed on screen. A failed step stops the rest.")]
+    async fn display_act(&self, Parameters(mut a): Parameters<ActArgs>) -> Reply {
+        let extra = std::mem::take(&mut a.extra);
+        let step_note = Extra::steps_note(a.steps.iter().map(|s| &s.extra));
+        Reply::from(self.display_act_impl(a).await).with_ignored(&extra).with_step_note(step_note)
+    }
+
+    async fn display_act_impl(&self, args: ActArgs) -> String {
         let Some(sock) = active_socket() else {
             return not_running_text("display_act");
         };
@@ -879,10 +925,14 @@ impl AmiceServer {
     }
 
     #[tool(description = "Save a PNG screenshot of the display (supports optional crop=[x,y,w,h], max_width downscaling, and inline_image=true).")]
-    async fn display_screenshot(&self, Parameters(args): Parameters<DisplayScreenshotArgs>) -> CallToolResult {
+    async fn display_screenshot(&self, Parameters(mut args): Parameters<DisplayScreenshotArgs>) -> CallToolResult {
+        let extra = std::mem::take(&mut args.extra);
         let Some(sock) = active_socket() else {
             return CallToolResult::error(vec![ContentBlock::text(not_running_text("display_screenshot"))]);
         };
+        if let Some(Err(e)) = args.crop.map(check_crop) {
+            return CallToolResult::error(vec![ContentBlock::text(e)]);
+        }
         let target_path = if args.output_path.is_empty() {
             logs_dir().join("screenshot.png")
         } else {
@@ -900,6 +950,10 @@ impl AmiceServer {
                         let _ = write!(txt, " · click coords use {dw}×{dh}");
                     }
                 }
+                if let Some(note) = extra.note() {
+                    txt.push('\n');
+                    txt.push_str(&note);
+                }
                 let mut blocks = vec![ContentBlock::text(txt)];
                 if args.inline_image {
                     if let Ok(bytes) = fs::read(&target_path) {
@@ -913,7 +967,12 @@ impl AmiceServer {
     }
 
     #[tool(description = "Control browser tabs via CDP: list open tabs, navigate to a URL, open a new tab, switch tabs, or close a tab. Reports updated screen.")]
-    async fn display_tabs(&self, Parameters(args): Parameters<DisplayTabsArgs>) -> String {
+    async fn display_tabs(&self, Parameters(mut a): Parameters<DisplayTabsArgs>) -> Reply {
+        let extra = std::mem::take(&mut a.extra);
+        Reply::from(self.display_tabs_impl(a).await).with_ignored(&extra)
+    }
+
+    async fn display_tabs_impl(&self, args: DisplayTabsArgs) -> String {
         let act = normalize_tab_action(&args.action);
         match act.as_str() {
             "list" => format_tabs_text(&self.inspector.list_tabs().await),
@@ -1099,7 +1158,7 @@ mod tests {
             "3/3 ok · z"
         );
         let s = format_act_text(3, &k(&["click", "drag", "key"]), &["x".into()], Some(&(1, "boom".to_string())));
-        assert_eq!(s, "1/3 ok · step 1 (drag): boom");
+        assert_eq!(s, "error: 1/3 ok · step 1 (drag): boom");
     }
 
     #[test]

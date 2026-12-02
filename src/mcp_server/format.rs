@@ -19,6 +19,49 @@ pub(super) fn format_app_line(app: &DesktopEntry) -> String {
     s
 }
 
+/// `detail` tokens -> (colors, coords). Unknown tokens are an error so typos are not silent.
+pub(super) fn parse_detail(detail: &str) -> Result<(bool, bool), String> {
+    let (mut colors, mut coords) = (false, false);
+    for tok in detail.split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()) {
+        match tok.as_str() {
+            t if t.starts_with("color") => colors = true,
+            t if t.starts_with("coord") => coords = true,
+            other => {
+                return Err(format!("error: unknown detail '{other}' · use 'colors', 'coords' or 'colors,coords'"));
+            }
+        }
+    }
+    Ok((colors, coords))
+}
+
+/// Reject crops that are empty or start off-screen.
+pub(super) fn check_crop(crop: [i32; 4]) -> Result<(), String> {
+    let [x, y, w, h] = crop;
+    if w <= 0 || h <= 0 || x < 0 || y < 0 {
+        return Err(format!("error: invalid crop {crop:?} · use crop=[x,y,w,h] with x,y >= 0 and w,h > 0"));
+    }
+    Ok(())
+}
+
+/// Pinned apps first (stable), then one page. Returns (page, total matches).
+pub(super) fn page_apps(
+    mut matches: Vec<DesktopEntry>,
+    pinned: &std::collections::HashSet<String>,
+    skip: usize,
+    limit: usize,
+) -> (Vec<DesktopEntry>, usize) {
+    if !pinned.is_empty() {
+        matches.sort_by_key(|m| !pinned.contains(&m.id));
+    }
+    let total = matches.len();
+    (matches.into_iter().skip(skip).take(limit.max(1)).collect(), total)
+}
+
+/// One compact line per app: `name · id`, `* ` prefix when pinned.
+pub(super) fn format_app_compact(app: &DesktopEntry, pinned: bool) -> String {
+    format!("{}{} · {}", if pinned { "* " } else { "" }, app.name, app.id)
+}
+
 /// True when a pinned dock entry has an open window (matched on name, id or executable).
 pub(super) fn dock_entry_running(app: &DesktopEntry, wins: &[Value]) -> bool {
     let base = app.command.rsplit('/').next().unwrap_or("").to_lowercase();
@@ -229,10 +272,41 @@ pub(super) fn format_act_text(total: usize, kinds: &[String], done: &[String], f
             None => format!("{total}/{total} ok"),
         },
         (_, Some((i, e))) => format!(
-            "{}/{total} ok · step {i} ({}): {}",
+            "error: {}/{total} ok · step {i} ({}): {}",
             done.len(),
             kinds.get(*i).map(String::as_str).unwrap_or("step"),
             bare(e)
         ),
+    }
+}
+
+#[cfg(test)]
+mod app_compact_tests {
+    use super::*;
+
+    #[test]
+    fn detail_and_crop_validation() {
+        assert_eq!(parse_detail("").unwrap(), (false, false));
+        assert_eq!(parse_detail("Colors, coords").unwrap(), (true, true));
+        assert!(parse_detail("colros").unwrap_err().starts_with("error: unknown detail 'colros'"));
+        assert!(check_crop([0, 0, 0, 0]).is_err() && check_crop([-1, 0, 5, 5]).is_err());
+        assert!(check_crop([0, 0, 10, 10]).is_ok());
+    }
+
+    #[test]
+    fn pinned_first_then_pages() {
+        let mk = |id: &str| DesktopEntry { id: id.into(), name: id.into(), ..Default::default() };
+        let pinned: std::collections::HashSet<String> = ["c".to_string()].into();
+        let (p, total) = page_apps(vec![mk("a"), mk("b"), mk("c"), mk("d")], &pinned, 0, 2);
+        assert_eq!((p.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), total), (vec!["c", "a"], 4));
+        let (p, _) = page_apps(vec![mk("a"), mk("b"), mk("c"), mk("d")], &pinned, 2, 5);
+        assert_eq!(p.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["b", "d"]);
+    }
+
+    #[test]
+    fn compact_line_is_name_and_id_with_pin_marker() {
+        let app = DesktopEntry { name: "Calculator".into(), id: "calc.desktop".into(), exec: "/usr/bin/calc".into(), ..Default::default() };
+        assert_eq!(format_app_compact(&app, false), "Calculator · calc.desktop");
+        assert_eq!(format_app_compact(&app, true), "* Calculator · calc.desktop");
     }
 }

@@ -5,6 +5,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::reply::Extra;
+
 /// Trim schemars boilerplate that is re-sent on every `tools/list`: `"default": null`,
 /// integer `format` (int32/uint) and `"minimum": 0`. Nullable types are kept so clients
 /// that send explicit nulls for optional fields still validate.
@@ -32,6 +34,9 @@ pub struct SessionArgs {
     #[serde(default)]
     #[schemars(description = "For start: app/command to open (empty = Desktop Shell).")]
     pub command: String,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: Extra,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -43,6 +48,9 @@ pub struct WindowsArgs {
     #[serde(default)]
     #[schemars(description = "Window id, or title/app substring. Empty = active window.")]
     pub window: String,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: Extra,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -60,6 +68,15 @@ pub struct AppsArgs {
     #[serde(default)]
     #[schemars(description = "Max results (default 15).")]
     pub limit: usize,
+    #[serde(default)]
+    #[schemars(description = "Skip this many results (paging).")]
+    pub skip: usize,
+    #[serde(default)]
+    #[schemars(description = "'full' adds exec path, description and categories.")]
+    pub detail: String,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: Extra,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -98,6 +115,9 @@ pub struct DisplayElementsArgs {
     #[serde(default)]
     #[schemars(description = "Target window/app name (default: foreground window).")]
     pub app: String,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: Extra,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -115,6 +135,9 @@ pub struct DisplayScreenshotArgs {
     #[serde(default)]
     #[schemars(description = "If true, also attach the PNG inline as MCP image content (useful when client has no file-read tool).")]
     pub inline_image: bool,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: Extra,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -129,6 +152,9 @@ pub struct DisplayTabsArgs {
     #[serde(default)]
     #[schemars(description = "URL for 'navigate' or 'new' (e.g. 'https://example.com').")]
     pub url: String,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: Extra,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -139,6 +165,9 @@ pub struct ActArgs {
     #[serde(default)]
     #[schemars(description = "No pointer glide, 10ms between steps (drawing, big batches).")]
     pub fast: bool,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: Extra,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -153,26 +182,8 @@ pub struct Step {
     #[schemars(description = "Target by visible label when there is no ref.")]
     pub name: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Pixel x (click/move/down/up, drag start).")]
-    pub x: Option<i32>,
-    #[serde(default)]
-    #[schemars(description = "Pixel y (click/move/down/up, drag start).")]
-    pub y: Option<i32>,
-    #[serde(default)]
-    #[schemars(description = "Drag end x.")]
-    pub x2: Option<i32>,
-    #[serde(default)]
-    #[schemars(description = "Drag end y.")]
-    pub y2: Option<i32>,
-    #[serde(default)]
     #[schemars(description = "[[x,y],...] for clicks (stamp) or stroke (polyline).")]
     pub points: Option<Vec<[i32; 2]>>,
-    #[serde(default)]
-    #[schemars(description = "Close the stroke back to its first point.")]
-    pub close: Option<bool>,
-    #[serde(default)]
-    #[schemars(description = "Interpolation steps for drag/stroke (default 10).")]
-    pub steps: Option<usize>,
     #[serde(default)]
     #[schemars(description = "left (default) | right | middle.")]
     pub button: Option<String>,
@@ -186,12 +197,6 @@ pub struct Step {
     #[schemars(description = "Key or combo for key: Return, Escape, ctrl+l, alt+F4.")]
     pub combo: Option<String>,
     #[serde(default)]
-    #[schemars(description = "Scroll steps: +dy down (default 10), +dx right.")]
-    pub dy: Option<i32>,
-    #[serde(default)]
-    #[schemars(description = "Horizontal scroll steps (+ right).")]
-    pub dx: Option<i32>,
-    #[serde(default)]
     #[schemars(description = "Seconds to wait (default 0.2).")]
     pub duration: Option<f64>,
     #[serde(default)]
@@ -200,6 +205,43 @@ pub struct Step {
     #[serde(default)]
     #[schemars(description = "0-based match index when several elements share the name.")]
     pub nth: Option<usize>,
+    #[serde(default)]
+    #[schemars(description = "Pixel [x,y] (click/move/down/up, drag start).")]
+    pub at: Option<[i32; 2]>,
+    #[serde(default)]
+    #[schemars(description = "Drag end [x,y].")]
+    pub to: Option<[i32; 2]>,
+    #[serde(default)]
+    #[schemars(description = "Scroll [dx,dy] steps: +dy down (default [0,10]), +dx right.")]
+    pub scroll: Option<[i32; 2]>,
+    // Legacy flat fields: still accepted, hidden from the schema.
+    #[serde(default)]
+    #[schemars(skip)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    #[schemars(skip)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    #[schemars(skip)]
+    pub x2: Option<i32>,
+    #[serde(default)]
+    #[schemars(skip)]
+    pub y2: Option<i32>,
+    #[serde(default)]
+    #[schemars(skip)]
+    pub dx: Option<i32>,
+    #[serde(default)]
+    #[schemars(skip)]
+    pub dy: Option<i32>,
+    #[serde(default)]
+    #[schemars(skip)]
+    pub close: Option<bool>,
+    #[serde(default)]
+    #[schemars(skip)]
+    pub steps: Option<usize>,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub extra: Extra,
 }
 
 pub(super) fn normalize_control_action(raw: &str) -> &'static str {
@@ -312,5 +354,46 @@ pub(super) fn normalize_step_action(raw: &str) -> String {
             "invalid" => low,
             a => a.to_string(),
         },
+    }
+}
+
+impl Step {
+    pub fn px(&self) -> Option<i32> {
+        self.at.map(|p| p[0]).or(self.x)
+    }
+    pub fn py(&self) -> Option<i32> {
+        self.at.map(|p| p[1]).or(self.y)
+    }
+    pub fn tx(&self) -> Option<i32> {
+        self.to.map(|p| p[0]).or(self.x2)
+    }
+    pub fn ty(&self) -> Option<i32> {
+        self.to.map(|p| p[1]).or(self.y2)
+    }
+    pub fn sdx(&self) -> Option<i32> {
+        self.scroll.map(|p| p[0]).or(self.dx)
+    }
+    pub fn sdy(&self) -> Option<i32> {
+        self.scroll.map(|p| p[1]).or(self.dy)
+    }
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::*;
+
+    fn step(json: &str) -> Step {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn at_to_scroll_and_legacy_fields_resolve() {
+        let s = step(r#"{"action":"drag","at":[1,2],"to":[3,4]}"#);
+        assert_eq!((s.px(), s.py(), s.tx(), s.ty()), (Some(1), Some(2), Some(3), Some(4)));
+        let l = step(r#"{"action":"click","x":5,"y":6,"dx":0,"dy":-3}"#);
+        assert_eq!((l.px(), l.py(), l.sdx(), l.sdy()), (Some(5), Some(6), Some(0), Some(-3)));
+        let sc = step(r#"{"action":"scroll","scroll":[2,0]}"#);
+        assert_eq!((sc.sdx(), sc.sdy()), (Some(2), Some(0)));
+        assert!(l.extra.note().is_none(), "legacy fields are not 'ignored'");
     }
 }

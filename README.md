@@ -19,7 +19,7 @@ Unlike traditional browser-only automation or fragile vision-based screenshot lo
 
 ### 1. Strict Sandbox Preservation & Security
 - **Zero Sandbox Bypass**: Never uses `--no-sandbox` or sandbox relaxation flags. Full Linux kernel user namespaces, Zygote processes, and Snap/AppArmor confinement profiles remain 100% active by executing native package launchers without stripping confinement wrappers.
-- **Zero Host Credential Pollution**: Runs a dedicated SecretService / GNOME Keyring daemon attached to an isolated private D-Bus bus for native apps, keeping passwords, auth tokens, and encryption keys inside `<project_root>/storage/keyrings/`. Confined Snap/Flatpak launchers automatically connect to the user systemd session bus for scope tracking while keeping isolated profiles.
+- **Zero Host Credential Pollution**: Runs a dedicated SecretService / GNOME Keyring daemon attached to an isolated private D-Bus bus for native apps that support Secret Service, keeping their passwords, auth tokens, and encryption keys inside `<project_root>/storage/keyrings/`. Chromium and Electron apps are the exception: they are launched with `--password-store=basic` (to avoid keyring-unlock prompts that hang headless runs), so their saved passwords and cookies live in `<project_root>/storage/profiles/<app>/` with only weak protection. Treat that folder as sensitive. Confined Snap/Flatpak launchers automatically connect to the user systemd session bus for scope tracking while keeping isolated profiles.
 - **In-Project Persistent Storage**: All application configurations, browser profiles, session caches, and state files are dynamically mapped and reused under `<project_root>/storage/profiles/<app>/` (with reverse-DNS ID isolation for Flatpak applications).
 
 ### 2. Universal Dynamic Framework Discovery (Zero Hardcoded App Names)
@@ -35,10 +35,10 @@ Unlike traditional browser-only automation or fragile vision-based screenshot lo
 - **Read-Only Wrapper Unwrapping**: Dynamically parses wrapper scripts and Snap metadata (`meta/snap.yaml`) solely for runtime detection (`$SNAP`, `$HERE`, `$DIR`), while executing original launchers intact so AppArmor and Snap/Flatpak runtime library mounts are preserved.
 
 ### 3. Desktop Search & Discovery Pipeline
-- **Search Bar Pipeline (`display_search`)**: Direct programmatic pipeline querying the live compositor app catalog (with offline `amice desk --apps` fallback).
+- **Search Bar Pipeline (`display_apps`)**: Direct programmatic pipeline querying the live compositor app catalog (with offline `amice desk --apps` fallback).
 - **XDG Catalog Discovery**: Scans user (`~/.local/share/applications`), system (`/usr/share/applications`), Snap (`/var/lib/snapd/desktop/applications`), and Flatpak catalogs (`OnlyShowIn`/`NotShowIn`/`TryExec` aware).
 - **Multi-Field Weighted Scoring**: Ranks applications by matching query against display `Name`, `GenericName` (e.g. "Web Browser", "Text Editor"), `Exec` command, desktop file stem, `Keywords`, `Categories`, and descriptions.
-- **Direct Launch Option**: `display_search(query="...", launch_first=True)` finds the top match and launches it directly, waiting until the window maps.
+- **Direct Launch Option**: `display_apps(action="launch", query="...")` launches an app by name, desktop ID or command, waiting until the window maps.
 
 ### 4. Interactive Desktop Shell & Multi-Window Management
 - **Integrated Rust Compositor Shell (`src/desk/ui.rs`, `src/desk/state.rs`)**: GPU-composited desktop rendered inside `amice desk` beneath client windows:
@@ -46,9 +46,9 @@ Unlike traditional browser-only automation or fragile vision-based screenshot lo
   - **Category Pills**: Quick category filtering (`All`, `Development`, `Internet`, `Office`, `Graphics`, `Media`, `System`, `Utilities`).
   - **App Grid (App List)**: Responsive multi-column grid of application tiles with SVG/PNG/JPEG system icons and `OnlyShowIn`/`NotShowIn` filtering.
   - **Unified Bottom Dock**: Centered floating pill dock displaying real icons for host GNOME favorites, optional custom pins (`storage/dock.json`), active and minimized windows (with status pills), and the 9-dots "Show Applications" toggle.
-- **Agent-Control Perimeter Lock**: Gated liquid-glass frame gradient & host input lock (`display_control` `"take"` / `"release"`, with transient auto-lease during input/automation calls).
+- **Agent-Control Perimeter Lock**: Gated liquid-glass frame gradient & host input lock (`display_session` `"take"` / `"release"`, with transient auto-lease during input/automation calls).
 - **Compositor Multi-Window Sensing & Control (`src/wm.rs`, `src/client.rs`)**: Direct state & Unix-socket control (`desk-<socket>.json` + `ctl-<socket>.sock`) supporting `minimize`, `unminimize`, `maximize`, `unmaximize`, `restore`, `fullscreen`, `focus`, `close`, and `minimize_all`, while sensing `minimized`, `maximized`, `activated`, `visible`, `occluded`, `has_ssd`, and exact screen bounding boxes.
-- **Interactive Shell Inspection**: All Dock buttons, search bar, categories, and App Grid tiles are exposed directly through `display_elements()` and `display_insta_click()`.
+- **Interactive Shell Inspection**: All Dock buttons, search bar, categories, and App Grid tiles are exposed directly through `display_elements` and `display_act`.
 
 ### 5. Multi-Engine Unified Inspector & Semantic Input
 - **Window-Aware Unified Routing (`src/inspector.rs`)**: Automatically targets the active foreground window (falling back to the `amice-desk` shell when all app windows are minimized), shifts window coordinates into global screen space, blocks/warns on minimized targets instead of issuing stale blind clicks, and merges button/layout color extraction (`theme`, `background`, `surface`, `accent`, `foreground`, `border`) directly alongside text and coordinate discovery:
@@ -72,7 +72,7 @@ amice/
 ├── README.md                   # Complete architectural guide & documentation
 ├── Cargo.toml                  # Unified Rust binary crate (control plane, MCP server, compositor)
 ├── assets/                     # Pointer SVG (`amice_pointer.svg`), liquid-glass frame (`liquid_glass_frame.svg`), & wallpaper (`wallpaper.jpg`)
-├── src/                        # Single-crate source (`main.rs`, `mcp_server.rs`, `display.rs`, `client.rs`, `wm.rs`, `inspector.rs`, `cdp.rs`, `atspi_client.rs`, `colors.rs`, `launcher.rs`, `paths.rs`, `desk/`)
+├── src/                        # Single-crate source (`main.rs`, `mcp_server.rs`, `mcp_server/`, `snapshot.rs`, `display.rs`, `client.rs`, `wm.rs`, `inspector.rs`, `cdp.rs`, `atspi_client.rs`, `colors.rs`, `launcher.rs`, `paths.rs`, `desk/`)
 ├── bin/                        # Compiled single binary (`amice`) & auto-building MCP wrapper (`amice-mcp`)
 └── storage/                    # Strictly isolated in-project runtime storage (gitignored)
     ├── dock.json               # Pinned dock application configuration
@@ -86,41 +86,17 @@ amice/
 
 ## MCP Tool Reference
 
-The `amice` server exposes 22 self-described MCP tools tuned for reliable agent automation (including compact small-model schemas, high-throughput batching, alias normalization, launch readiness waits, and recovery hints):
+The `amice` server exposes 7 tools. Replies are compact one-line text; errors set MCP `isError` and read `error: ... · hint: ...`, and unknown parameters are reported as an `ignored: …` line instead of being dropped. Actions return what changed on screen (a screen diff or the new screen state), so a separate look call is rarely needed.
 
-### Desktop Lifecycle, Multi-Window & Search
-| Tool | Arguments | Description |
+| Tool | Main arguments | Description |
 |---|---|---|
-| `display_status` | *none* | Return active compositor, display PID, Wayland socket, agent-control mode, and live window summary. |
-| `display_windows` | *none* | Sense all open windows with `minimized`, `maximized`, `activated`, `fullscreen`, `visible`, `occluded`, and `bbox`. |
-| `display_window` | `action`, `window=""`, `window_id=None`, `app=""` | Run `focus`, `minimize`, `unminimize`, `maximize`, `unmaximize`, `restore`, `fullscreen`, `unfullscreen`, `close`, `minimize_all`, `toggle_minimize`, `toggle_maximize`. |
-| `display_control` | `action="status"` | Lock (`take`), unlock (`release`), or inspect (`status`) agent control mode and liquid-glass gradient. |
-| `display_start` | `command=""` | Start the nested Wayland display (defaults to Desktop Shell with Dock & App Grid). |
-| `display_stop` | *none* | Gracefully terminate the nested display, private bus, and child applications. |
-| `display_launch` | `command` | Launch an application by name, desktop ID, or command, waiting for its window and CDP readiness. |
-| `display_search` | `query=""`, `category=""`, `limit=15`, `launch_first=False`, `refresh=False` | Search installed desktop apps with optional immediate launch of the top match. |
-| `display_dock` | `action="list"`, `launch=""`, `add=""`, `remove=""` | List, launch, pin (`add`), or unpin (`remove`) dock applications. |
-| `display_applist` | `category=""`, `query=""`, `limit=25` | Query the catalog of applications in the App Grid. |
-
-### UI Inspection & Semantic Interaction
-| Tool | Arguments | Description |
-|---|---|---|
-| `display_elements` | `app=""`, `query=""`, `role=""`, `limit=30`, `in_viewport_only=True`, `include_colors=True` | Inspect visible UI elements on the target or foreground window with window state, button colors, and layout colors. |
-| `display_insta_click` | `name`, `app=""`, `action="click"`, `text=""`, `submit=False`, `nth=0` | Locate element by name, auto-scroll into view, and click/type (returning available elements if missing). |
-| `display_tabs` | `action="list"`, `target_id=""`, `url=""` | Manage browser tabs (`list`, `navigate`, `new`, `switch`, `close`). |
-| `display_scroll` | `dy=10`, `dx=0` | Scroll vertically (`dy`, positive=down) or horizontally (`dx`). |
-| `display_screenshot` | `output_path=""`, `crop=None`, `max_width=None`, `inline_image=False` | Capture display PNG screenshot directly from the compositor with optional `crop`, `max_width` downscale, and `inline_image` attachment. |
-
-### Direct Input Automation
-| Tool | Arguments | Description |
-|---|---|---|
-| `display_type` | `text` | Type string (ASCII or Unicode) into focused control via compositor. |
-| `display_key` | `combo` | Send key combo (e.g. `'Return'`, `'Escape'`, `'ctrl+a'`, `'BackSpace'`). |
-| `display_click` | `x=None`, `y=None`, `button="left"` | Move and click mouse button at absolute display coordinates. |
-| `display_move` | `x`, `y` | Move pointer smoothly to absolute coordinates `(x, y)` on the display. |
-| `display_drag` | `x1, y1, x2, y2`, `button="left"`, `steps=12` | Press button at `(x1, y1)`, drag smoothly across intermediate steps, and release at `(x2, y2)`. |
-| `display_batch` | `steps`, `fast=False`, `compact=True` | Execute action sequence (`click`, `move`, `drag`, `stroke`, `clicks`, `down`, `up`, `type`, `key`, `wait`, `insta_click`) with optional non-gliding `fast` mode and compact output. |
-| `display_debug` | *none* | Inspect running sockets, debug protocols, and control routes. |
+| `display_session` | `action=status\|start\|stop\|take\|release`, `command` | Display lifecycle and agent input control. `stop` closes all apps; `take` locks host input to the agent (liquid-glass frame) and `release` returns it. |
+| `display_windows` | `action=list\|status\|debug\|focus\|minimize\|unminimize\|maximize\|unmaximize\|restore\|fullscreen\|unfullscreen\|close\|minimize_all`, `window` | List windows with state and bounds, or act on one (window id, or title/app substring; empty = active window). |
+| `display_apps` | `action=search\|launch\|dock\|pin\|unpin`, `query`, `category`, `limit`, `skip`, `detail` | Search installed apps (pinned first, pageable), launch one and wait for its window, and manage the Dock. |
+| `display_elements` | `app`, `in`, `ref`, `find`, `role`, `text`, `detail`, `depth`, `limit`, `skip`, `changes` | Read the active window as a compact tree with stable refs (`e34`): screen + page map by default, plus scoped views, search, and diffs. Read-only. |
+| `display_act` | `steps=[{action, ref\|name\|at, ...}]`, `fast` | Run input steps in order: `click`, `double_click`, `type`, `set_text`, `key`, `scroll`, `move`, `drag`, `stroke`, `clicks`, `down`, `up`, `wait` (`duration` in seconds). A failed step stops the rest. |
+| `display_screenshot` | `crop=[x,y,w,h]`, `max_width`, `inline_image`, `output_path` | PNG screenshot from the compositor (click coordinates use the full display size). |
+| `display_tabs` | `action=list\|navigate\|new\|switch\|close`, `target_id`, `url` | Browser tabs via CDP, with short handles `t1`, `t2`, … (Chromium-based browsers only). |
 
 ---
 
@@ -128,71 +104,43 @@ The `amice` server exposes 22 self-described MCP tools tuned for reliable agent 
 
 ### 1. Application Discovery & Launching
 ```python
-# Search for installed applications matching "browser"
-result = display_search(query="browser")
-
-# Pipeline: Search and immediately launch the top result into the display
-display_search(query="terminal", launch_first=True)
-
-# Or launch directly by human name or command
-display_launch("Files")
-display_launch("Visual Studio Code")
+display_apps(action="search", query="browser")
+display_apps(action="launch", query="Files")              # waits for the window, returns its screen tree
+display_apps(action="launch", query="Visual Studio Code")
 ```
 
-### 2. Semantic UI Interaction with Auto-Scroll
+### 2. Semantic UI Interaction
 ```python
-# Discover interactive elements on screen
-elements = display_elements(limit=30)
-
-# Click an element semantically by name (auto-scrolls into center if off-screen)
-display_insta_click(name="Search", action="click")
-
-# Type text into an input box
-display_insta_click(name="Address and search bar", action="set_text", text="https://github.com")
-
-# Press Enter
-display_key("Return")
+display_elements()                                        # screen + page map, refs like e34
+display_elements(find="Search")                           # locate by visible text
+display_act(steps=[{"action": "click", "ref": "e7"}])     # off-screen elements are scrolled into view
+display_act(steps=[
+    {"action": "set_text", "name": "Address and search bar", "text": "https://github.com"},
+    {"action": "key", "combo": "Return"},
+])
 ```
 
-### 3. Browser Multi-Tab Lifecycle (CDP)
+### 3. Browser Tabs (CDP)
 ```python
-# List open browser tabs
-tabs = display_tabs(action="list")
-
-# Open a new tab
-new_tab = display_tabs(action="new", url="https://news.ycombinator.com")
-
-# Switch active tab
-display_tabs(action="switch", target_id=new_tab["tab"]["id"])
-
-# Close tab
-display_tabs(action="close", target_id=new_tab["tab"]["id"])
+display_tabs(action="list")                               # t1, t2, ...
+display_tabs(action="new", url="https://news.ycombinator.com")
+display_tabs(action="switch", target_id="t2")
+display_tabs(action="close", target_id="t2")
 ```
 
-### 4. Multi-Window Management & State Sensing
+### 4. Multi-Window Management
 ```python
-# Inspect all open windows with minimized/maximized/active/occluded states
-wins = display_windows()
-
-# Maximize, unmaximize, minimize, or switch focus between windows
-display_window(action="maximize", app="firefox")
-display_window(action="minimize", app="firefox")
-display_window(action="focus", app="chromium")
-
-# Minimize all windows to inspect/use the desktop shell or restore from the dock
-display_window(action="minimize_all")
+display_windows()                                         # all windows with minimized/maximized/active state
+display_windows(action="maximize", window="firefox")
+display_windows(action="focus", window="chromium")
+display_windows(action="minimize_all")                    # back to the desktop shell
 ```
 
-### 5. Dock & App Grid Management
+### 5. Dock & App Grid
 ```python
-# Query current dock configuration
-dock = display_dock(action="list")
-
-# Launch an app from the dock
-display_dock(launch="Files")
-
-# Query the full application list grid for development tools
-dev_apps = display_applist(category="Development")
+display_apps(action="dock")                               # running apps are marked with *
+display_apps(action="pin", query="Files")
+display_apps(category="Development")                      # browse the app grid by category
 ```
 
 ---

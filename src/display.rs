@@ -89,8 +89,19 @@ fn spawn_helper_with_stdin(
     std::thread::sleep(Duration::from_millis(settle_ms));
     match child.try_wait() {
         Ok(Some(st)) => Err(format!("{name} exited with {st}")),
-        _ => Ok(child.id()),
+        _ => {
+            let pid = child.id();
+            reap(child);
+            Ok(pid)
+        }
     }
+}
+
+/// Wait on a child in the background so it is reaped (no zombie) when it exits.
+fn reap(mut child: Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 fn spawn_helper(cmd: &mut Command, name: &str, settle_ms: u64) -> Result<u32, String> {
@@ -401,8 +412,10 @@ fn start_display_a11y(bus_address: &str, a11y_dir: &std::path::Path) -> Value {
         }
     }
 
+    let a11y_pid = child.id();
+    reap(child);
     json!({
-        "pid": child.id(),
+        "pid": a11y_pid,
         "address": real_bus,
         "dir": dir,
     })
@@ -731,6 +744,7 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>) -> Value {
 
     let Some(sock) = assigned_socket else {
         let _ = child.kill();
+        let _ = child.wait();
         return json!({"ok": false, "error": format!("Could not detect active Wayland socket for {comp_name}")});
     };
 
@@ -739,6 +753,7 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>) -> Value {
     update_bus_activation_env(&bus_addr, &sock, a11y_addr);
 
     let comp_pid = child.id();
+    reap(child);
     let state = json!({
         "pid": comp_pid,
         "compositor": comp_name,

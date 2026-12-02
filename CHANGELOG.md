@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-02
+
+### Security
+- **Restrict CDP Origins (`src/launcher.rs`)**: Removed `--remote-allow-origins=*` from Chromium/Electron remote debugging flags so browser webpages cannot open WebSocket connections to `127.0.0.1:9222+`, while native `amice` CDP clients remain unaffected.
+
 ## [0.4.6] - 2026-12-02
 
 ### Added

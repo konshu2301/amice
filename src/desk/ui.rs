@@ -196,6 +196,11 @@ pub struct FontSet {
     glyphs: RefCell<HashMap<(bool, char, u16), CachedGlyph>>,
 }
 
+fn fatal_font(msg: &str) -> ! {
+    eprintln!("amice: font error: {msg}");
+    std::process::exit(1)
+}
+
 impl FontSet {
     pub fn load() -> Self {
         let regular_candidates = [
@@ -214,7 +219,7 @@ impl FontSet {
             regular_candidates
                 .iter()
                 .find_map(|p| fs::read(p).ok())
-                .expect("No sans-serif TrueType font found under /usr/share/fonts")
+                .unwrap_or_else(|| fatal_font("no sans-serif TrueType font found under /usr/share/fonts; install fonts-noto-core or fonts-dejavu-core"))
                 .into_boxed_slice(),
         );
         let bold_bytes: &'static [u8] = bold_candidates
@@ -224,8 +229,8 @@ impl FontSet {
             .unwrap_or(reg_bytes);
 
         Self {
-            regular: Face::parse(reg_bytes, 0).expect("Invalid regular font"),
-            bold: Face::parse(bold_bytes, 0).expect("Invalid bold font"),
+            regular: Face::parse(reg_bytes, 0).unwrap_or_else(|_| fatal_font("invalid regular font")),
+            bold: Face::parse(bold_bytes, 0).unwrap_or_else(|_| fatal_font("invalid bold font")),
             advances: RefCell::new(HashMap::new()),
             glyphs: RefCell::new(HashMap::new()),
         }

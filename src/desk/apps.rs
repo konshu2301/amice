@@ -1199,7 +1199,7 @@ pub fn launch_app(args: &[String], wayland_socket: &str) {
         .any(|k| bin_name.contains(k))
         && !final_args.iter().any(|a| a.starts_with("--password-store="))
     {
-        final_args.push("--password-store=basic".to_string());
+        final_args.push("--password-store=gnome-libsecret".to_string());
         if !bin_name.contains("code") {
             final_args.push("--enable-features=UseOzonePlatform".to_string());
             final_args.push("--ozone-platform=wayland".to_string());

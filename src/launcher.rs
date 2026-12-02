@@ -891,7 +891,8 @@ pub struct PreparedCommand {
 fn chromium_launch_flags(user_data_path: &Path, debug_port: Option<u16>) -> Vec<String> {
     let mut flags = vec![
         format!("--user-data-dir={}", user_data_path.display()),
-        "--password-store=basic".to_string(),
+        // Store encryption key in Secret Service (storage/keyrings/) instead of hardcoded "basic".
+        "--password-store=gnome-libsecret".to_string(),
         "--force-renderer-accessibility".to_string(),
         "--ozone-platform=wayland".to_string(),
         "--enable-features=UseOzonePlatform,WaylandWindowDecorations".to_string(),

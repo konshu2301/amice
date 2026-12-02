@@ -888,6 +888,25 @@ pub struct PreparedCommand {
     pub meta: Value,
 }
 
+fn chromium_launch_flags(user_data_path: &Path, debug_port: Option<u16>) -> Vec<String> {
+    let mut flags = vec![
+        format!("--user-data-dir={}", user_data_path.display()),
+        "--password-store=basic".to_string(),
+        "--force-renderer-accessibility".to_string(),
+        "--ozone-platform=wayland".to_string(),
+        "--enable-features=UseOzonePlatform,WaylandWindowDecorations".to_string(),
+    ];
+    if let Some(port) = debug_port {
+        flags.extend([
+            format!("--remote-debugging-port={port}"),
+            "--remote-debugging-address=127.0.0.1".to_string(),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+        ]);
+    }
+    flags
+}
+
 pub fn prepare_command(
     raw_cmd: &[String],
     wayland_socket: Option<&str>,
@@ -1085,28 +1104,14 @@ pub fn prepare_command(
 
     match app_spec.runtime {
         RuntimeType::Chromium | RuntimeType::Electron => {
-            let mut flags = vec![
-                format!("--user-data-dir={}", user_data_path.display()),
-                // Basic avoids interactive gcr-prompter Unlock Keyring dialogs stalling headless browser automation.
-                "--password-store=basic".to_string(),
-                "--force-renderer-accessibility".to_string(),
-                "--ozone-platform=wayland".to_string(),
-                "--enable-features=UseOzonePlatform,WaylandWindowDecorations".to_string(),
-            ];
             if app_spec.supports_cdp {
                 let port = find_free_port(9222, 100, &used_ports)
                     .ok_or_else(|| "No free CDP port available".to_string())?;
                 used_ports.insert(port);
                 debug_port = Some(port);
                 debug_protocol = Some("cdp".to_string());
-                flags.extend([
-                    format!("--remote-debugging-port={port}"),
-                    "--remote-debugging-address=127.0.0.1".to_string(),
-                    "--remote-allow-origins=*".to_string(),
-                    "--no-first-run".to_string(),
-                    "--no-default-browser-check".to_string(),
-                ]);
             }
+            let mut flags = chromium_launch_flags(&user_data_path, debug_port);
             flags.extend(app_spec.default_flags);
             let mut to_add = Vec::new();
             for arg in flags {

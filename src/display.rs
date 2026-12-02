@@ -269,31 +269,35 @@ fn start_display_bus(a11y_dir: &std::path::Path) -> Result<(String, i32), String
     Ok((parts[0].to_string(), pid))
 }
 
-fn keyring_secret(kdir: &std::path::Path, env_pass: Option<&str>) -> String {
+fn keyring_secret(kdir: &std::path::Path, env_pass: Option<&str>) -> Result<String, String> {
     if let Some(p) = env_pass {
-        return p.to_string();
+        return Ok(p.to_string());
     }
     let path = kdir.join(".unlock");
     if let Ok(s) = fs::read_to_string(&path) {
-        return s.trim_end_matches(['\r', '\n']).to_string();
+        return Ok(s.trim_end_matches(['\r', '\n']).to_string());
     }
     // Preserve compatibility with an existing login.keyring created before .unlock existed.
     if kdir.join("login.keyring").exists() {
-        return String::new();
+        return Ok(String::new());
     }
+    // Never fall back to a predictable key: if entropy is unavailable, fail instead.
     let mut raw = [0u8; 16];
-    if let Ok(mut f) = File::open("/dev/urandom") {
-        let _ = std::io::Read::read_exact(&mut f, &mut raw);
-    }
+    File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut raw))
+        .map_err(|e| format!("keyring secret: cannot read /dev/urandom: {e}"))?;
     let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
         Ok(mut f) => {
-            let _ = f.write_all(hex.as_bytes());
-            hex
+            // An unpersisted secret would lock the keyring forever, so a failed write is an error.
+            f.write_all(hex.as_bytes())
+                .map_err(|e| format!("keyring secret: cannot persist {}: {e}", path.display()))?;
+            Ok(hex)
         }
+        // Lost a creation race: use the winner's secret.
         Err(_) => fs::read_to_string(&path)
             .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
-            .unwrap_or(hex),
+            .map_err(|e| format!("keyring secret: cannot read {}: {e}", path.display())),
     }
 }
 
@@ -310,7 +314,7 @@ fn start_keyring(bus_address: &str) -> Result<Value, String> {
     let ctrl_dir = kdir.join("control");
     let unlock_input = format!(
         "{}\n",
-        keyring_secret(&kdir, std::env::var("AMICE_KEYRING_PASS").ok().as_deref())
+        keyring_secret(&kdir, std::env::var("AMICE_KEYRING_PASS").ok().as_deref())?
     );
 
     let pid = spawn_helper_with_stdin(
@@ -495,11 +499,12 @@ fn shell_split(s: &str) -> Vec<String> {
 }
 
 pub fn shell_join(args: &[String]) -> String {
+    // Only characters that are inert to `sh` stay bare; everything else (`;`, `&`, `|`, `*`, `~`, `#`,
+    // backticks, parens, redirects, newlines...) is single-quoted so one argv entry stays one word.
+    let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | ',' | '=' | '+' | '@' | '%');
     args.iter()
         .map(|a| {
-            if a.is_empty()
-                || a.chars().any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '$'))
-            {
+            if a.is_empty() || !a.chars().all(safe) {
                 format!("'{}'", a.replace('\'', "'\"'\"'"))
             } else {
                 a.clone()
@@ -1168,4 +1173,43 @@ pub async fn run_notify_daemon(bus_address: String, log_path: Option<PathBuf>) -
 
     tokio::signal::ctrl_c().await.ok();
     Ok(())
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn shell_join_quotes_every_metacharacter() {
+        assert_eq!(shell_join(&s(&["firefox", "https://x.com/?a=1&b=2"])), "firefox 'https://x.com/?a=1&b=2'");
+        assert_eq!(shell_join(&s(&["a;b", "c|d", "$(x)", "`y`", "~", "*", "#z"])), "'a;b' 'c|d' '$(x)' '`y`' '~' '*' '#z'");
+        assert_eq!(shell_join(&s(&["it's"])), "'it'\"'\"'s'");
+        assert_eq!(shell_join(&s(&["", "plain-arg_1.txt"])), "'' plain-arg_1.txt");
+    }
+
+    #[test]
+    fn shell_join_round_trips_through_sh() {
+        let args = s(&["printf", "%s|", "a;b", "c&d", "$HOME", "e f", "it's"]);
+        let out = Command::new("sh").arg("-c").arg(shell_join(&args)).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a;b|c&d|$HOME|e f|it's|");
+    }
+
+    #[test]
+    fn keyring_secret_is_random_persisted_and_private() {
+        let dir = std::env::temp_dir().join(format!("amice-kr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = keyring_secret(&dir, None).unwrap();
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, "0".repeat(32));
+        assert_eq!(keyring_secret(&dir, None).unwrap(), a);
+        let mode = fs::metadata(dir.join(".unlock")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(keyring_secret(&dir, Some("envpass")).unwrap(), "envpass");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

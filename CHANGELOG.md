@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-02
+
+### Security
+- **Keyring-Backed Browser Encryption (`src/launcher.rs`, `src/desk/apps.rs`, `README.md`)**: Switched Chromium/Electron launches from `--password-store=basic` to `--password-store=gnome-libsecret` against the isolated unlocked keyring under `storage/keyrings/`.
+
 ## [0.4.8] - 2026-12-02
 
 ### Security

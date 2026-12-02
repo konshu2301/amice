@@ -8,6 +8,7 @@ mod inspector;
 mod launcher;
 mod mcp_server;
 mod paths;
+mod snapshot;
 mod wm;
 
 use std::fs;
@@ -21,7 +22,86 @@ use crate::display::{current_socket, display_status_with_windows, run_notify_dae
 use crate::inspector::UnifiedInspector;
 use crate::launcher::search_applications;
 use crate::paths::{get_version, logs_dir, project_root};
+use crate::snapshot::parse_ref;
 use crate::wm::{list_windows_async, window_action_async};
+
+async fn run_elements_cli(args: &[String]) {
+    let mut app: Option<&str> = None;
+    let mut scope = "";
+    let mut find = "";
+    let mut role = "";
+    let mut node_ref = "";
+    let mut text = false;
+    let mut colors = false;
+    let mut coords = false;
+    let mut as_json = false;
+    let mut depth = 0usize;
+    let mut limit = 0usize;
+    let mut skip = 0usize;
+
+    for raw in args {
+        let s = raw.as_str();
+        if s == "--json" {
+            as_json = true;
+        } else if s == "--text" {
+            text = true;
+        } else if s == "--colors" {
+            colors = true;
+        } else if s == "--coords" {
+            coords = true;
+        } else if let Some(v) = s.strip_prefix("--in=") {
+            scope = v;
+        } else if let Some(v) = s.strip_prefix("--find=") {
+            find = v;
+        } else if let Some(v) = s.strip_prefix("--role=") {
+            role = v;
+        } else if let Some(v) = s.strip_prefix("--ref=") {
+            node_ref = v;
+        } else if let Some(v) = s.strip_prefix("--depth=") {
+            depth = v.parse().unwrap_or(0);
+        } else if let Some(v) = s.strip_prefix("--limit=") {
+            limit = v.parse().unwrap_or(0);
+        } else if let Some(v) = s.strip_prefix("--skip=") {
+            skip = v.parse().unwrap_or(0);
+        } else if !s.starts_with('-') && !s.is_empty() && app.is_none() {
+            app = Some(s);
+        }
+    }
+
+    let insp = UnifiedInspector::new();
+    if as_json {
+        let res = insp
+            .inspect_with_context(app, true, false, (!find.is_empty()).then_some(find), (!role.is_empty()).then_some(role), true)
+            .await;
+        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+        return;
+    }
+
+    match insp.capture_snapshot(app, text, colors).await {
+        Ok(mut snap) => {
+            snap.show_colors = colors;
+            snap.show_coords = coords;
+            let lim = if limit == 0 { 0 } else { limit.clamp(1, 500) };
+            let out = if !node_ref.is_empty() {
+                match parse_ref(node_ref) {
+                    Some(r) => snap.render_locate(r),
+                    None => format!("error: '{node_ref}' is not a ref (like e34)"),
+                }
+            } else if !find.is_empty() || !role.is_empty() {
+                snap.render_find(find, role, if lim == 0 { 12 } else { lim }, skip)
+            } else if !scope.is_empty() {
+                snap.render_scope(scope, depth.min(12), lim, skip)
+            } else {
+                snap.render_default(if lim == 0 { 80 } else { lim }, skip)
+            };
+            println!("{out}");
+        }
+        Err(e) => {
+            eprintln!("elements error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
 
 fn install_connector_and_config() -> Result<Value, String> {
     let root = project_root();
@@ -202,13 +282,8 @@ async fn run_command(args: Vec<String>) {
             let res = search_applications(q, "", 20, false);
             println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
         }
-        "elements" => {
-            let app = args.get(2).filter(|s| !s.is_empty()).map(String::as_str);
-            let insp = UnifiedInspector::new();
-            let res = insp
-                .inspect_with_context(app, true, false, None, None, true)
-                .await;
-            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+        "elements" | "look" => {
+            run_elements_cli(&args[2..]).await;
         }
         "screenshot" => {
             let out = args
@@ -235,7 +310,7 @@ async fn run_command(args: Vec<String>) {
             println!("amice {} (rust {})", get_version(), env!("CARGO_PKG_VERSION"));
         }
         other => {
-            eprintln!("Unknown subcommand '{other}'. Usage: amice [mcp|desk|notify|toplevel|status|control|start|stop|windows|search|elements|screenshot|install|version]");
+            eprintln!("Unknown subcommand '{other}'. Usage: amice [mcp|desk|notify|toplevel|status|control|start|stop|windows|search|elements|look|screenshot|install|version]");
             std::process::exit(1);
         }
     }

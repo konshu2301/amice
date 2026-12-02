@@ -175,6 +175,11 @@ pub const EXTRACT_ELEMENTS_JS: &str = r##"
     }
     return results;
 
+    /*__COLOR_HELPERS__*/
+})()
+"##;
+
+const CSS_COLOR_HELPERS_JS: &str = r##"
     function _extractLayoutColors() {
         const htmlSt = window.getComputedStyle(document.documentElement);
         const body = document.body || document.documentElement;
@@ -302,6 +307,321 @@ pub const EXTRACT_ELEMENTS_JS: &str = r##"
         }
         return out;
     }
+"##;
+
+/// Walks the page once and returns its accessible tree as compact rows, in document order:
+/// `[ref, parentRow, role, name, flags, level, x, y, w, h, vis, value]`.
+/// Only actions, headings, landmarks, alerts and lists are kept (plus prose blocks when `text=true`);
+/// wrappers collapse into their parents. Refs are stable for the life of the document.
+pub const SNAPSHOT_JS: &str = r##"
+(() => {
+    const W = window, D = document;
+    const INCLUDE_TEXT = /*__INCLUDE_TEXT__*/false;
+    const INCLUDE_COLORS = /*__INCLUDE_COLORS__*/false;
+    if (!W.__amice) W.__amice = { doc: Math.random().toString(36).slice(2, 8), next: 1 };
+    const A = W.__amice;
+    const vh = W.innerHeight || D.documentElement.clientHeight;
+    const vw = W.innerWidth || D.documentElement.clientWidth;
+    const MAXN = 20000;
+    const rows = [];
+    let trunc = false;
+
+    const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'LINK', 'SVG']);
+    const INTER = new Set(['link', 'button', 'textbox', 'searchbox', 'checkbox', 'radio', 'combobox',
+        'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'switch', 'slider', 'spinbutton',
+        'option', 'treeitem', 'clickable']);
+    const FIELD = new Set(['textbox', 'searchbox', 'combobox', 'slider', 'spinbutton']);
+    const KEEP_ARIA = new Set([...INTER, 'banner', 'navigation', 'main', 'contentinfo',
+        'complementary', 'search', 'form', 'region', 'dialog', 'alertdialog', 'tablist',
+        'toolbar', 'menu', 'menubar', 'listbox', 'radiogroup', 'tree', 'group',
+        'heading', 'list', 'alert', 'status', 'log', 'article']);
+    const INTER_SEL = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="textbox"],[role="searchbox"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"]';
+
+    const clip = (s, n) => {
+        s = (s || '').replace(/\s+/g, ' ').trim();
+        return s.length > n ? s.slice(0, n - 1) + '\u2026' : s;
+    };
+
+    const hasLabel = el => Boolean((el.getAttribute('aria-label') || '').trim() || (el.getAttribute('aria-labelledby') || '').trim());
+
+    function roleOf(el, inText) {
+        const tag = el.tagName;
+        const rawRole = (el.getAttribute('role') || '').trim().toLowerCase();
+        if (rawRole) {
+            const toks = rawRole.split(/\s+/).filter(r => r && r !== 'presentation' && r !== 'none' && r !== 'generic' && r !== 'text');
+            const interHit = toks.find(r => INTER.has(r));
+            if (interHit) return interHit;
+            if (toks.length) {
+                const ar = toks[0];
+                if (tag === 'A' && el.hasAttribute('href') && !KEEP_ARIA.has(ar)) return 'link';
+                if ((ar === 'region' || ar === 'form' || ar === 'group') && !hasLabel(el)) return '';
+                if (KEEP_ARIA.has(ar)) return ar;
+                if (INCLUDE_TEXT && ar === 'note' && !inText) return 'prose';
+            }
+        }
+        switch (tag) {
+            case 'A': return el.hasAttribute('href') ? 'link' : '';
+            case 'BUTTON': case 'SUMMARY': return 'button';
+            case 'SELECT': return 'combobox';
+            case 'TEXTAREA': return 'textbox';
+            case 'INPUT': {
+                const t = (el.getAttribute('type') || 'text').toLowerCase();
+                if (t === 'hidden') return '';
+                if (['button', 'submit', 'reset', 'image', 'file', 'color'].includes(t)) return 'button';
+                if (t === 'checkbox') return 'checkbox';
+                if (t === 'radio') return 'radio';
+                if (t === 'range') return 'slider';
+                if (t === 'search') return 'searchbox';
+                return 'textbox';
+            }
+            case 'H1': case 'H2': case 'H3': case 'H4': case 'H5': case 'H6': return 'heading';
+            case 'NAV': return 'navigation';
+            case 'MAIN': return 'main';
+            case 'ASIDE': return 'complementary';
+            case 'SEARCH': return 'search';
+            case 'HEADER': return el.closest('article,section,main,aside,nav') ? '' : 'banner';
+            case 'FOOTER': return el.closest('article,section,main,aside,nav') ? '' : 'contentinfo';
+            case 'FORM': return (hasLabel(el) || el.getAttribute('name')) ? 'form' : '';
+            case 'SECTION': return hasLabel(el) ? 'region' : '';
+            case 'ARTICLE': return hasLabel(el) ? 'article' : '';
+            case 'FIELDSET': {
+                const lg = el.querySelector(':scope > legend');
+                return (hasLabel(el) || (lg && (lg.innerText || '').trim())) ? 'group' : '';
+            }
+            case 'DIALOG': return 'dialog';
+            case 'UL': case 'OL': return 'list';
+            default: break;
+        }
+        if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) {
+            return 'textbox';
+        }
+        if (INCLUDE_TEXT && !inText) {
+            if (tag === 'P' || tag === 'BLOCKQUOTE' || tag === 'PRE' || tag === 'FIGCAPTION' || tag === 'DT' || tag === 'DD' || tag === 'CAPTION') {
+                return 'prose';
+            }
+            if (tag === 'TR' && !el.querySelector('table,ul,ol')) {
+                return 'prose';
+            }
+            if (tag === 'LI' && !el.closest('nav') && !el.querySelector('ul,ol,p,table')) {
+                const full = (el.innerText || '').trim();
+                const linkTxt = Array.from(el.querySelectorAll('a,button')).map(x => (x.innerText || '').trim()).join('');
+                if (full && full.length > linkTxt.length + 2) return 'prose';
+            }
+        }
+        return '';
+    }
+
+    function ariaName(el) {
+        const lb = el.getAttribute('aria-labelledby');
+        if (lb) {
+            const t = lb.split(/\s+/).map(id => {
+                const x = D.getElementById(id);
+                return x ? (x.innerText || x.textContent || '') : '';
+            }).join(' ');
+            if (t.trim()) return clip(t, 100);
+        }
+        const al = el.getAttribute('aria-label');
+        return al && al.trim() ? clip(al, 100) : '';
+    }
+
+    function hrefFallback(el) {
+        const fig = el.closest('figure');
+        const cap = fig && fig.querySelector('figcaption');
+        if (cap) {
+            const ct = (cap.innerText || cap.textContent || '').trim();
+            if (ct) return clip(ct, 80);
+        }
+        try {
+            const u = new URL(el.href, location.href);
+            const segs = u.pathname.split('/').filter(Boolean);
+            const last = segs.length ? decodeURIComponent(segs[segs.length - 1]).replace(/_/g, ' ') : '';
+            if (last && last !== 'Main Page') return clip(last, 60);
+            if (u.hostname) return clip(u.hostname.replace(/^www\./, ''), 60);
+        } catch (e) {}
+        return '';
+    }
+
+    function nameOf(el, role, useText) {
+        const a = ariaName(el);
+        if (a) return a;
+        const tag = el.tagName;
+        if (tag === 'FIELDSET') {
+            const lg = el.querySelector(':scope > legend');
+            if (lg && (lg.innerText || lg.textContent || '').trim()) return clip(lg.innerText || lg.textContent, 100);
+        }
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) {
+            const type = (el.getAttribute('type') || '').toLowerCase();
+            if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes(type) && el.value) return clip(el.value, 100);
+            if (el.labels && el.labels.length) {
+                const l = clip(el.labels[0].innerText || el.labels[0].textContent, 100);
+                if (l) return l;
+            }
+            const ph = el.getAttribute('placeholder') || el.getAttribute('data-placeholder');
+            if (ph && ph.trim()) return clip(ph, 100);
+            const t = el.getAttribute('title');
+            if (t && t.trim()) return clip(t, 100);
+            return el.getAttribute('name') || (el.id ? '#' + el.id : '');
+        }
+        if (!useText) return '';
+        if (role === 'prose') {
+            if (tag === 'TR' && el.cells) {
+                const rowTxt = Array.from(el.cells).map(c => clip(c.innerText || c.textContent, 120)).filter(Boolean).join(' · ');
+                return clip(rowTxt, 360);
+            }
+            return clip(el.innerText || el.textContent, 360);
+        }
+        const inner = clip(el.innerText || el.textContent, 100);
+        if (inner) return inner;
+        for (const im of el.querySelectorAll('img[alt]')) {
+            const alt = (im.getAttribute('alt') || '').trim();
+            if (alt) return clip(alt, 100);
+        }
+        for (const ca of el.querySelectorAll('[aria-label]')) {
+            const v = (ca.getAttribute('aria-label') || '').trim();
+            if (v) return clip(v, 100);
+        }
+        for (const st of el.querySelectorAll('svg title')) {
+            const v = (st.textContent || '').trim();
+            if (v) return clip(v, 100);
+        }
+        const title = el.getAttribute('title');
+        if (title && title.trim()) return clip(title, 100);
+        if (tag === 'A' && el.hasAttribute('href')) {
+            const fb = hrefFallback(el);
+            if (fb) return fb;
+        }
+        return el.id ? '#' + el.id : '';
+    }
+
+    function visible(el, st) {
+        if (el.checkVisibility) {
+            try { return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }); } catch (e) {}
+        }
+        return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+    }
+
+    function effectiveRect(el, st, role) {
+        let rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0 && visible(el, st)) return rect;
+        if (st.opacity === '0' && (el.tagName === 'INPUT' || role === 'button' || role === 'checkbox' || role === 'radio' || role === 'switch')) {
+            const cssVis = el.checkVisibility ? el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true }) : (st.display !== 'none' && st.visibility !== 'hidden');
+            if (cssVis && el.labels && el.labels.length) {
+                for (const lbl of el.labels) {
+                    const lr = lbl.getBoundingClientRect();
+                    if (lr.width > 0 && lr.height > 0 && visible(lbl, W.getComputedStyle(lbl))) {
+                        return (rect.width > 4 && rect.height > 4) ? rect : lr;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    function walk(el, parentIdx, inInter, inText, parentPtr, depth) {
+        if (rows.length >= MAXN) { trunc = true; return; }
+        if (depth > 400 || el.nodeType !== 1 || SKIP.has(el.tagName.toUpperCase())) return;
+        if (el.getAttribute('aria-hidden') === 'true') return;
+        const st = W.getComputedStyle(el);
+        if (st.display === 'none') return;
+        const tag = el.tagName;
+        const ptr = st.cursor === 'pointer';
+        let myIdx = parentIdx, nowInter = inInter, nowText = inText;
+
+        if (!inInter) {
+            let role = roleOf(el, inText);
+            if (!role && tag !== 'BODY' && tag !== 'HTML' && !(tag === 'LABEL' && el.control) &&
+                (el.hasAttribute('onclick') || el.tabIndex >= 0 || (ptr && !parentPtr)) &&
+                !el.querySelector(INTER_SEL)) {
+                role = 'clickable';
+            }
+            if (role) {
+                const rect = effectiveRect(el, st, role);
+                if (rect) {
+                    const isInter = INTER.has(role);
+                    const useText = isInter || role === 'heading' || role === 'alert' || role === 'status' || role === 'log' || role === 'prose';
+                    const name = nameOf(el, role, useText);
+                    const keep = !(role === 'clickable' && (!name || name.length > 80)) &&
+                                 !((role === 'heading' || role === 'prose') && !name) &&
+                                 !((role === 'alert' || role === 'status' || role === 'log') && !name && !el.querySelector(INTER_SEL));
+                    if (keep) {
+                        let ref = el.__amiceRef;
+                        if (!ref) {
+                            ref = A.next++;
+                            try { el.__amiceRef = ref; el.setAttribute('data-amice-ref', String(ref)); } catch (e) {}
+                        }
+                        const flags = [];
+                        if (el.disabled === true || el.getAttribute('aria-disabled') === 'true') flags.push('disabled');
+                        if (el.readOnly === true || el.getAttribute('aria-readonly') === 'true') flags.push('readonly');
+                        const ac = el.getAttribute('aria-checked');
+                        if (ac === 'mixed') flags.push('mixed');
+                        else if ((el.checked === true && !(tag === 'INPUT' && el.type === 'checkbox' && role === 'button')) || ac === 'true') flags.push('checked');
+                        const ex = el.getAttribute('aria-expanded');
+                        if (ex === 'true') flags.push('expanded');
+                        else if (ex === 'false') flags.push('collapsed');
+                        else if (tag === 'SUMMARY' && el.parentElement && el.parentElement.tagName === 'DETAILS') {
+                            flags.push(el.parentElement.open ? 'expanded' : 'collapsed');
+                        } else if (tag === 'INPUT' && el.type === 'checkbox' && role === 'button') {
+                            flags.push(el.checked ? 'expanded' : 'collapsed');
+                        }
+                        if (el.getAttribute('aria-selected') === 'true' || (tag === 'OPTION' && el.selected)) flags.push('selected');
+                        if (el.getAttribute('aria-pressed') === 'true') flags.push('pressed');
+                        const cur = el.getAttribute('aria-current');
+                        if (cur && cur !== 'false' && role === 'link') flags.push('current');
+                        if (el.required === true || el.getAttribute('aria-required') === 'true') flags.push('required');
+                        if (el.getAttribute('aria-invalid') === 'true') flags.push('invalid');
+                        if (D.activeElement === el) flags.push('focused');
+                        let value = '';
+                        if (FIELD.has(role)) {
+                            if (tag === 'SELECT') value = clip(el.selectedIndex >= 0 && el.options[el.selectedIndex] ? el.options[el.selectedIndex].text : '', 40);
+                            else if (el.type === 'password') value = el.value ? '\u2022\u2022\u2022\u2022' : '';
+                            else if (el.isContentEditable) value = clip(el.innerText || el.textContent, 40);
+                            else value = clip(el.value != null ? String(el.value) : (el.getAttribute('aria-valuenow') || ''), 40);
+                        }
+                        const level = role === 'heading'
+                            ? (tag.length === 2 && tag[0] === 'H' ? Number(tag[1]) : (Number(el.getAttribute('aria-level')) || 2))
+                            : 0;
+                        const vis = rect.bottom <= 0 ? 1
+                            : (rect.top >= vh || rect.right <= 0 || rect.left >= vw) ? 2 : 0;
+                        let col = '';
+                        if (INCLUDE_COLORS && role !== 'prose') {
+                            const c = _extractCssColors(el, st);
+                            col = c.background + (c.foreground ? '/' + c.foreground : '') + (c.border ? ' b:' + c.border : '');
+                        }
+                        rows.push(INCLUDE_COLORS
+                            ? [ref, parentIdx, role, name, flags.join(' '), level,
+                                Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height),
+                                vis, value, col]
+                            : [ref, parentIdx, role, name, flags.join(' '), level,
+                                Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height),
+                                vis, value]);
+                        myIdx = rows.length - 1;
+                        nowInter = isInter;
+                        if (role === 'prose') nowText = true;
+                    }
+                }
+            }
+        }
+        if (nowInter && myIdx !== parentIdx) return;   // do not descend into an emitted action
+        if (el.shadowRoot) {
+            for (const c of el.shadowRoot.children) walk(c, myIdx, nowInter, nowText, ptr, depth + 1);
+        }
+        for (const c of el.children) walk(c, myIdx, nowInter, nowText, ptr, depth + 1);
+    }
+
+    walk(D.body || D.documentElement, -1, false, false, false, 0);
+
+    let modal = null;
+    const m = D.querySelector('dialog[open], [aria-modal="true"]');
+    if (m && m.__amiceRef) modal = m.__amiceRef;
+
+    const out = {
+        doc: A.doc, url: location.href, title: D.title || '', w: vw, h: vh,
+        sy: Math.round(W.scrollY || 0), sh: Math.round(D.documentElement.scrollHeight || 0),
+        modal: modal, trunc: trunc, n: rows
+    };
+    if (INCLUDE_COLORS) out.layout = _extractLayoutColors();
+    return out;
+    /*__COLOR_HELPERS__*/
 })()
 "##;
 
@@ -615,6 +935,78 @@ impl CdpClient {
         }
     }
 
+    /// The whole page as compact rows (see `SNAPSHOT_JS`).
+    pub async fn snapshot(&self, include_text: bool, include_colors: bool) -> Result<Value, String> {
+        let mut script = SNAPSHOT_JS.to_string();
+        if include_text {
+            script = script.replacen("/*__INCLUDE_TEXT__*/false", "true", 1);
+        }
+        if include_colors {
+            script = script
+                .replacen("/*__INCLUDE_COLORS__*/false", "true", 1)
+                .replacen("/*__COLOR_HELPERS__*/", CSS_COLOR_HELPERS_JS, 1);
+        }
+        let v = self.evaluate(&script, None).await?;
+        if v.is_object() {
+            Ok(v)
+        } else {
+            Err("page snapshot returned no data".to_string())
+        }
+    }
+
+    /// Wait briefly for a navigated document to leave `loading` state.
+    pub async fn wait_ready(&self, max_ms: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(max_ms);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(v) = self
+                .evaluate("document.readyState !== 'loading' && Boolean(document.body)", None)
+                .await
+            {
+                if v.as_bool() == Some(true) {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(90)).await;
+        }
+    }
+
+    /// Centre of the element with this snapshot ref, scrolling it into view only if needed.
+    /// `None` when the element is gone or hidden (stale ref).
+    pub async fn scroll_ref_into_view(&self, r: u32) -> Option<[i32; 2]> {
+        let script = format!(
+            "(() => {{
+                let el = document.querySelector('[data-amice-ref=\"{r}\"]');
+                if (!el) return null;
+                let b = el.getBoundingClientRect();
+                if ((b.width <= 4 || b.height <= 4) && el.labels && el.labels.length > 0) {{
+                    const lbl = Array.from(el.labels).find(l => {{
+                        const lb = l.getBoundingClientRect();
+                        return lb.width > 0 && lb.height > 0;
+                    }});
+                    if (lbl) {{
+                        el = lbl;
+                        b = el.getBoundingClientRect();
+                    }}
+                }}
+                if (b.width <= 0 || b.height <= 0) return null;
+                const vh = window.innerHeight, vw = window.innerWidth;
+                if (b.top < 0 || b.bottom > vh || b.left < 0 || b.right > vw) {{
+                    el.scrollIntoView({{behavior: 'instant', block: 'center', inline: 'center'}});
+                    b = el.getBoundingClientRect();
+                }}
+                if (b.width <= 0 || b.height <= 0) return null;
+                return [Math.round(b.left + b.width / 2), Math.round(b.top + b.height / 2)];
+            }})()"
+        );
+        let val = self.evaluate(&script, None).await.ok()?;
+        let arr = val.as_array()?;
+        if arr.len() == 2 {
+            Some([arr[0].as_i64()? as i32, arr[1].as_i64()? as i32])
+        } else {
+            None
+        }
+    }
+
     pub async fn navigate(&self, url: &str) -> bool {
         self.cdp_command("Page.navigate", json!({"url": url}), None)
             .await
@@ -624,7 +1016,9 @@ impl CdpClient {
 
     pub async fn dump_ui_tree(&self, include_colors: bool) -> Result<Vec<Value>, String> {
         let script = if include_colors {
-            EXTRACT_ELEMENTS_JS.replacen("/*__INCLUDE_COLORS__*/false", "true", 1)
+            EXTRACT_ELEMENTS_JS
+                .replacen("/*__INCLUDE_COLORS__*/false", "true", 1)
+                .replacen("/*__COLOR_HELPERS__*/", CSS_COLOR_HELPERS_JS, 1)
         } else {
             EXTRACT_ELEMENTS_JS.to_string()
         };
@@ -633,7 +1027,9 @@ impl CdpClient {
     }
 
     pub async fn dump_ui_with_colors(&self, include_colors: bool) -> Result<(Vec<Value>, Value), String> {
-        let mut script = EXTRACT_ELEMENTS_JS.replacen("/*__WITH_LAYOUT__*/false", "true", 1);
+        let mut script = EXTRACT_ELEMENTS_JS
+            .replacen("/*__WITH_LAYOUT__*/false", "true", 1)
+            .replacen("/*__COLOR_HELPERS__*/", CSS_COLOR_HELPERS_JS, 1);
         if include_colors {
             script = script.replacen("/*__INCLUDE_COLORS__*/false", "true", 1);
         }

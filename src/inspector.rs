@@ -11,6 +11,7 @@ use crate::atspi_client::{
 use crate::cdp::CdpClient;
 use crate::colors::annotate_elements_and_layout;
 use crate::display::{current_socket, status as display_status};
+use crate::snapshot::Snapshot;
 use crate::wm::{find_window, list_windows_async};
 
 /// The `origin` of a resolved window context (`[0, 0]` when absent).
@@ -71,6 +72,13 @@ fn window_origin(w: &Value, geometry_based: bool) -> [i32; 2] {
 
 fn pid_of(w: &Value) -> Option<u32> {
     w.get("pid").and_then(Value::as_u64).map(|p| p as u32)
+}
+
+/// Result of resolving a snapshot ref to a clickable point.
+pub enum RefPoint {
+    Found([i32; 2]),
+    Stale,
+    NoBrowser,
 }
 
 pub struct UnifiedInspector {
@@ -418,6 +426,111 @@ impl UnifiedInspector {
         Value::Object(out)
     }
 
+    /// Capture the whole window as a hierarchical snapshot: the browser DOM when the window
+    /// has a CDP port, otherwise the accessibility/shell tree.
+    pub async fn capture_snapshot(
+        &self,
+        app_name: Option<&str>,
+        include_text: bool,
+        include_colors: bool,
+    ) -> Result<Snapshot, String> {
+        let req_app = app_name.unwrap_or("").trim();
+        let ctx = self.resolve_window_context(app_name).await;
+        let win = ctx.get("window").cloned().unwrap_or(Value::Null);
+        if win.get("minimized").and_then(Value::as_bool) == Some(true) {
+            return Err("window is minimized; call display_windows(action=\"unminimize\") first".to_string());
+        }
+        let eff_app = ctx
+            .get("effective_app")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let label = win
+            .get("app")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| eff_app.clone())
+            .unwrap_or_else(|| "shell".to_string());
+        if let Some(port) = self
+            .resolve_cdp_port(eff_app.as_deref(), (!win.is_null()).then_some(&win))
+            .await
+        {
+            let client = self.ensure_cdp_for_port(port).await;
+            if let Ok(v) = client.snapshot(include_text, include_colors).await {
+                let mut snap = Snapshot::from_page(&v, &label, req_app, include_text)?;
+                match client.viewport_metrics().await {
+                    Some(m) => {
+                        let o = if win.is_null() { [0.0, 0.0] } else { page_origin(&win, m) };
+                        snap.shift_to_screen(m[0], o);
+                    }
+                    None => {
+                        let o = origin_of(&ctx);
+                        snap.shift_to_screen(1.0, [o[0] as f64, o[1] as f64]);
+                    }
+                }
+                return Ok(snap);
+            }
+        }
+        let res = self
+            .inspect_with_context(app_name, true, false, None, None, include_colors)
+            .await;
+        let items = res.get("elements").and_then(Value::as_array).cloned().unwrap_or_default();
+        let title = win.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+        let mut size = win
+            .get("client_size")
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == 2)
+            .map(|a| [0, 1].map(|i| a[i].as_i64().unwrap_or(0) as i32))
+            .unwrap_or([0, 0]);
+        if size == [0, 0] {
+            if let Some(st) = crate::client::state(None) {
+                let w = st["output"]["width"].as_i64().unwrap_or(0) as i32;
+                let h = st["output"]["height"].as_i64().unwrap_or(0) as i32;
+                if w > 0 && h > 0 {
+                    size = [w, h];
+                }
+            }
+        }
+        Ok(Snapshot::from_items_with_layout(
+            &items,
+            &label,
+            req_app,
+            &title,
+            size,
+            res.get("layout_colors"),
+        ))
+    }
+
+    /// Resolve a browser snapshot ref to a point on screen, scrolling to it if needed.
+    pub async fn ref_point(&self, r: u32, app_name: Option<&str>) -> RefPoint {
+        let ctx = self.resolve_window_context(app_name).await;
+        let win = ctx.get("window").cloned().unwrap_or(Value::Null);
+        let eff_app = ctx.get("effective_app").and_then(Value::as_str).map(ToString::to_string);
+        let client = match self
+            .resolve_cdp_port(eff_app.as_deref(), (!win.is_null()).then_some(&win))
+            .await
+        {
+            Some(port) => Some(self.ensure_cdp_for_port(port).await),
+            None => self.get_any_cdp_client().await,
+        };
+        let Some(client) = client else {
+            return RefPoint::NoBrowser;
+        };
+        let Some(c) = client.scroll_ref_into_view(r).await else {
+            return RefPoint::Stale;
+        };
+        let point = match client.viewport_metrics().await {
+            Some(m) => {
+                let o = page_origin(&ctx["window"], m);
+                [0, 1].map(|i| (o[i] + c[i] as f64 * m[0]).round() as i32)
+            }
+            None => {
+                let o = origin_of(&ctx);
+                [c[0] + o[0], c[1] + o[1]]
+            }
+        };
+        RefPoint::Found(point)
+    }
+
     pub async fn scroll_into_view(&self, element: &mut Value, app_name: Option<&str>) -> Option<[i32; 2]> {
         let client = self.get_any_cdp_client().await?;
         let id = element.get("id").and_then(Value::as_i64)?;
@@ -464,6 +577,7 @@ impl UnifiedInspector {
         };
         match client.new_tab(url).await {
             Ok(tab) => {
+                client.wait_ready(1500).await;
                 *self.cdp.lock().await = Some(client);
                 tab
             }
@@ -486,6 +600,10 @@ impl UnifiedInspector {
         let Some(client) = self.get_any_cdp_client().await else {
             return false;
         };
-        client.navigate(url).await
+        let ok = client.navigate(url).await;
+        if ok {
+            client.wait_ready(1500).await;
+        }
+        ok
     }
 }

@@ -3,6 +3,28 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Ref-Based Screen Snapshots (`src/snapshot.rs`, `src/cdp.rs`, `src/inspector.rs`)**: A hierarchical window tree with stable refs (`e34`), built from the browser DOM when CDP is available and from the AT-SPI/shell tree otherwise. Views: default, `outline`, `map`, `screen`, section/ref scope, `find`/`role`, and `changes` (diff). The CLI gained `amice look`.
+- **Action Replies Report What Changed (`src/mcp_server.rs`)**: Clicks, key presses, scrolls, tab changes, window actions and launches return a screen diff or the resulting screen state, so the model does not need a second look call.
+- **Short Tab Handles (`display_tabs`)**: `list` returns `t1`, `t2`, ... and `switch`/`close` accept them (full CDP target ids still work).
+
+### Changed
+- **BREAKING: Tool Surface 22 -> 7 (`src/mcp_server.rs`, `src/mcp_server/args.rs`, `src/mcp_server/format.rs`)**: `tools/list` shrank from 16,875 B to 8,409 B and the instructions from 1,637 B to 1,385 B (measured on the debug build against the 0.4.2 prebuilt binary). Old name -> new call:
+  - `display_start` / `display_stop` / `display_control` / `display_status` -> `display_session(action=start|stop|take|release|status)`
+  - `display_window` / `display_windows` / `display_debug` -> `display_windows(action=list|status|debug|focus|minimize|...)`
+  - `display_launch` / `display_search` / `display_applist` / `display_dock` -> `display_apps(action=launch|search|dock|pin|unpin)`
+  - `display_click` / `display_insta_click` / `display_move` / `display_drag` / `display_scroll` / `display_type` / `display_key` / `display_batch` -> `display_act(steps=[...])` (a single step is a one-element list; a failed step stops the rest)
+  - `display_elements`, `display_screenshot`, `display_tabs` keep their names.
+- **`display_elements` `colors` / `coords` Merged Into `detail`**: `detail="colors"`, `"coords"` or `"colors,coords"`.
+- **Compact Text Replies**: Status, windows, debug, control, tabs, apps and dock now return one-line text instead of JSON; errors use `error: ... · hint: ...`. `display_debug` no longer repeats the window list and `dock` marks running apps with `*` instead of dumping every window.
+- **Slimmer Tool Schemas**: A single `slim_schema` transform strips `"default": null`, integer `format` and `"minimum": 0` from every argument schema (nullable types are kept).
+- **`mcp_server.rs` Split**: Argument structs and alias normalizers moved to `mcp_server/args.rs`, text renderers to `mcp_server/format.rs` (pure move).
+
+### Fixed
+- **Stale Tool Names In Hints**: Error hints that pointed at removed tools (`display_insta_click`, `display_click`, `display_key`, `display_type`, `display_window`) now name `display_act` / `display_windows`.
+
 ## [0.4.2] - 2026-11-29
 
 ### Added

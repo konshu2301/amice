@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-02
+
+### Fixed
+- **Snapshot Scope, Paging & Diff Accuracy (`src/snapshot.rs`)**: Match numeric section headings (e.g. `"2024"`) by name before ref lookup, report `nothing past skip=N` when paging past end, suppress focus-only diffs with `none` empty flags, and track cycle-safe `opener_chain` links.
+
 ## [0.4.4] - 2026-12-02
 
 ### Fixed

@@ -84,6 +84,20 @@ fn normalize_native_role(raw: &str) -> String {
     }
 }
 
+/// Openers of `r`, nearest first (menu button, then the button that opens that menu, ...).
+pub fn opener_chain(map: &HashMap<u32, u32>, r: u32) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut cur = r;
+    while let Some(&o) = map.get(&cur) {
+        if o == r || out.contains(&o) || out.len() >= 6 {
+            break;
+        }
+        out.push(o);
+        cur = o;
+    }
+    out
+}
+
 /// Collapse whitespace, neutralise quotes, and cut to `max` characters.
 pub fn clip(s: &str, max: usize) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ").replace('"', "'");
@@ -154,6 +168,8 @@ pub struct Node {
 }
 
 pub struct Snapshot {
+    /// `(element ref, ref of the control that reveals it)` for elements inside menus/sections.
+    pub openers: Vec<(u32, u32)>,
     pub app: String,
     pub requested_app: String,
     pub title: String,
@@ -221,6 +237,15 @@ impl Snapshot {
     /// `[ref, parentIdx, role, name, flags, level, x, y, w, h, vis, value, (color)]`.
     pub fn from_page(v: &Value, app: &str, requested_app: &str, with_text: bool) -> Result<Self, String> {
         let rows = v.get("n").and_then(Value::as_array).ok_or("snapshot has no rows")?;
+        let openers: Vec<(u32, u32)> = v
+            .get("op")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| Some((p.get(0)?.as_u64()? as u32, p.get(1)?.as_u64()? as u32)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut nodes = Vec::with_capacity(rows.len());
         let mut has_colors = false;
         for (idx, row) in rows.iter().enumerate() {
@@ -291,6 +316,7 @@ impl Snapshot {
             truncated: v.get("trunc").and_then(Value::as_bool).unwrap_or(false),
             nodes,
             modal: None,
+            openers,
             acts_below: Vec::new(),
             on_sub: Vec::new(),
             act_pref: Vec::new(),
@@ -454,6 +480,7 @@ impl Snapshot {
             truncated: false,
             nodes,
             modal: None,
+            openers: Vec::new(),
             acts_below: Vec::new(),
             on_sub: Vec::new(),
             act_pref: Vec::new(),
@@ -693,6 +720,9 @@ impl Snapshot {
 
     fn page(lines: Vec<String>, skip: usize, limit: usize) -> String {
         let total = lines.len();
+        if total > 0 && skip >= total {
+            return format!("(nothing past skip={skip} · {total} lines in total)");
+        }
         let start = skip.min(total);
         let end = (start + limit.max(1)).min(total);
         let mut out = lines[start..end].join("\n");
@@ -938,8 +968,11 @@ impl Snapshot {
 
     /// Resolve `e34`, a landmark/heading name, or any element name to a node.
     fn resolve(&self, s: &str) -> Option<(usize, Vec<usize>)> {
-        if let Some(r) = parse_ref(s) {
-            return self.by_ref.get(&r).map(|&i| (i, Vec::new()));
+        // `e34` is a ref. A bare number such as "2024" is a section name first (years, "404"...).
+        if s.trim().starts_with(['e', 'E']) {
+            if let Some(&i) = parse_ref(s).and_then(|r| self.by_ref.get(&r)) {
+                return Some((i, Vec::new()));
+            }
         }
         let q = s.trim().to_lowercase();
         if q.is_empty() {
@@ -962,7 +995,9 @@ impl Snapshot {
             .filter_map(|i| tier(i).map(|t| (t, i)))
             .collect();
         hits.sort_by_key(|&(t, i)| (t, i));
-        let first = hits.first().map(|&(_, i)| i)?;
+        let Some(first) = hits.first().map(|&(_, i)| i) else {
+            return parse_ref(s).and_then(|r| self.by_ref.get(&r)).map(|&i| (i, Vec::new()));
+        };
         let alts = hits.iter().skip(1).map(|&(_, i)| i).collect();
         Some((first, alts))
     }
@@ -1204,6 +1239,9 @@ impl Snapshot {
             return format!("find \"{what}\" · 0 matches · try a shorter text, role=…, or in=\"outline\"");
         }
         let total = entries.len();
+        if skip >= total {
+            return format!("find \"{what}\" · {total} matches · nothing past skip={skip}");
+        }
         let start = skip.min(total);
         let end = (start + limit.max(1)).min(total);
         let mut out = format!("find \"{what}\" · {total} match{}", if total == 1 { "" } else { "es" });
@@ -1282,9 +1320,14 @@ impl Snapshot {
     }
 }
 
+/// Flags without `focused`: focus follows every click, so it is noise in a diff.
+fn calm_flags(f: &str) -> String {
+    f.split_whitespace().filter(|x| *x != "focused").collect::<Vec<_>>().join(" ")
+}
+
 fn flags_text(f: &str) -> String {
     if f.trim().is_empty() {
-        "[]".to_string()
+        "none".to_string()
     } else {
         format!("[{}]", f.split_whitespace().collect::<Vec<_>>().join(","))
     }
@@ -1370,11 +1413,12 @@ pub fn render_diff(prev: &Snapshot, new: &Snapshot) -> String {
             }
             Some(&pi) => {
                 let (p, n) = (&prev.nodes[pi], &new.nodes[i]);
-                if p.flags != n.flags || p.value != n.value || p.name != n.name {
+                let (pf, nf) = (calm_flags(&p.flags), calm_flags(&n.flags));
+                if pf != nf || p.value != n.value || p.name != n.name {
                     changed += 1;
                     let mut l = format!("~ {} e{}", new.label(i), n.r);
-                    if p.flags != n.flags {
-                        let _ = write!(l, " {} → {}", flags_text(&p.flags), flags_text(&n.flags));
+                    if pf != nf {
+                        let _ = write!(l, " {} → {}", flags_text(&pf), flags_text(&nf));
                     }
                     if p.value != n.value {
                         let _ = write!(l, " =\"{}\"", clip(&n.value, 40));
@@ -1756,5 +1800,56 @@ mod tests {
     fn clip_flattens_and_truncates() {
         assert_eq!(clip("a \"b\"\n c", 20), "a 'b' c");
         assert_eq!(clip("abcdefghij", 5), "abcd…");
+    }
+
+    #[test]
+    fn numeric_section_names_are_names_not_refs() {
+        let mut v = page();
+        fix_parents(&mut v);
+        v["n"][14][3] = json!("2024"); // heading ref 15 is now a year
+        let s = Snapshot::from_page(&v, "chromium", "", false).unwrap();
+        assert!(s.render_scope("2024", 3, 40, 0).starts_with("h2 \"2024\" e15"), "name wins");
+        assert!(s.render_scope("e15", 3, 40, 0).starts_with("h2 \"2024\" e15"), "eN is a ref");
+        assert!(s.render_scope("15", 3, 40, 0).starts_with("h2 \"2024\" e15"), "bare number falls back to a ref");
+    }
+
+    #[test]
+    fn paging_past_the_end_says_so() {
+        let s = snap();
+        assert!(s.render_find("", "h2", 1, 99).contains("nothing past skip=99"));
+        assert!(s.render_scope("outline", 3, 5, 9999).contains("nothing past skip=9999"));
+    }
+
+    #[test]
+    fn focus_only_changes_are_not_reported() {
+        let a = snap();
+        let mut v = page();
+        fix_parents(&mut v);
+        v["n"][2][4] = json!("focused"); // focus moved to the Donate link
+        let b = Snapshot::from_page(&v, "chromium", "", false).unwrap();
+        assert_eq!(render_diff(&a, &b), "no changes");
+    }
+
+    #[test]
+    fn an_emptied_flag_set_reads_as_none() {
+        let a = snap();
+        let mut v = page();
+        fix_parents(&mut v);
+        v["n"][1][4] = json!(""); // menu no longer collapsed
+        let b = Snapshot::from_page(&v, "chromium", "", false).unwrap();
+        let out = render_diff(&a, &b);
+        assert!(out.contains("[collapsed] → none"), "{out}");
+    }
+
+    #[test]
+    fn openers_are_parsed_and_chained() {
+        let mut v = page();
+        fix_parents(&mut v);
+        v["op"] = json!([[9, 4], [4, 2], [2, 9]]); // 9 <- 4 <- 2, then a cycle back to 9
+        let s = Snapshot::from_page(&v, "chromium", "", false).unwrap();
+        assert_eq!(s.openers, vec![(9, 4), (4, 2), (2, 9)]);
+        let map: HashMap<u32, u32> = s.openers.iter().copied().collect();
+        assert_eq!(opener_chain(&map, 9), vec![4, 2]);
+        assert!(opener_chain(&map, 77).is_empty());
     }
 }

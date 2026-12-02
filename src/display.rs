@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -52,9 +52,7 @@ fn terminate_pg(pid: Option<i32>) {
     }
 }
 
-/// Configure a child to run in its own session with no input.
-fn detached(cmd: &mut Command) -> &mut Command {
-    cmd.stdin(Stdio::null());
+fn with_setsid(cmd: &mut Command) -> &mut Command {
     unsafe {
         cmd.pre_exec(|| {
             nix::unistd::setsid().map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
@@ -63,18 +61,43 @@ fn detached(cmd: &mut Command) -> &mut Command {
     }
 }
 
-/// Spawn a silent background helper and check that it survives its first moments.
-fn spawn_helper(cmd: &mut Command, name: &str, settle_ms: u64) -> Result<u32, String> {
-    let mut child = detached(cmd)
+/// Configure a child to run in its own session with no input.
+fn detached(cmd: &mut Command) -> &mut Command {
+    cmd.stdin(Stdio::null());
+    with_setsid(cmd)
+}
+
+/// Spawn a silent background helper (optionally feeding stdin) and check that it survives its first moments.
+fn spawn_helper_with_stdin(
+    cmd: &mut Command,
+    name: &str,
+    settle_ms: u64,
+    stdin_data: Option<&[u8]>,
+) -> Result<u32, String> {
+    if stdin_data.is_some() {
+        with_setsid(cmd).stdin(Stdio::piped());
+    } else {
+        detached(cmd);
+    }
+    let mut child = cmd
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("{name} spawn failed: {e}"))?;
+    if let Some(data) = stdin_data {
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(data);
+        }
+    }
     std::thread::sleep(Duration::from_millis(settle_ms));
     match child.try_wait() {
         Ok(Some(st)) => Err(format!("{name} exited with {st}")),
         _ => Ok(child.id()),
     }
+}
+
+fn spawn_helper(cmd: &mut Command, name: &str, settle_ms: u64) -> Result<u32, String> {
+    spawn_helper_with_stdin(cmd, name, settle_ms, None)
 }
 
 /// Helpers started for a new desktop; stopped again unless the whole start succeeds.
@@ -246,24 +269,63 @@ fn start_display_bus(a11y_dir: &std::path::Path) -> Result<(String, i32), String
     Ok((parts[0].to_string(), pid))
 }
 
+fn keyring_secret(kdir: &std::path::Path, env_pass: Option<&str>) -> String {
+    if let Some(p) = env_pass {
+        return p.to_string();
+    }
+    let path = kdir.join(".unlock");
+    if let Ok(s) = fs::read_to_string(&path) {
+        return s.trim_end_matches(['\r', '\n']).to_string();
+    }
+    // Preserve compatibility with an existing login.keyring created before .unlock existed.
+    if kdir.join("login.keyring").exists() {
+        return String::new();
+    }
+    let mut raw = [0u8; 16];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        let _ = std::io::Read::read_exact(&mut f, &mut raw);
+    }
+    let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+    match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+        Ok(mut f) => {
+            let _ = f.write_all(hex.as_bytes());
+            hex
+        }
+        Err(_) => fs::read_to_string(&path)
+            .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
+            .unwrap_or(hex),
+    }
+}
+
 fn start_keyring(bus_address: &str) -> Result<Value, String> {
     let kdir = keyrings_dir();
     fs::create_dir_all(&kdir).map_err(|e| format!("keyrings dir failed: {e}"))?;
     let _ = fs::set_permissions(&kdir, fs::Permissions::from_mode(0o700));
+    let default_path = kdir.join("default");
+    if fs::read_to_string(&default_path).ok().as_deref().map(str::trim) != Some("login") {
+        // Point the default collection to the auto-unlocked login keyring so browsers never block on gcr-prompter.
+        let _ = fs::write(&default_path, b"login\n");
+    }
     let xdg_data_home = kdir.parent().unwrap_or(&kdir);
     let ctrl_dir = kdir.join("control");
+    let unlock_input = format!(
+        "{}\n",
+        keyring_secret(&kdir, std::env::var("AMICE_KEYRING_PASS").ok().as_deref())
+    );
 
-    let pid = spawn_helper(
+    let pid = spawn_helper_with_stdin(
         Command::new("gnome-keyring-daemon")
             .args([
                 "--foreground",
                 "--components=secrets",
+                "--unlock",
                 &format!("--control-directory={}", ctrl_dir.display()),
             ])
             .env("DBUS_SESSION_BUS_ADDRESS", bus_address)
             .env("XDG_DATA_HOME", xdg_data_home),
         "gnome-keyring-daemon",
         300,
+        Some(unlock_input.as_bytes()),
     )?;
 
     Ok(json!({

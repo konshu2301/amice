@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -25,7 +24,7 @@ use crate::display::{
 };
 use crate::inspector::{RefState, UnifiedInspector};
 use crate::launcher::{DesktopEntry, search_applications};
-use crate::paths::{dock_config_file, get_version, logs_dir};
+use crate::paths::{dock_config_file, get_version, resolve_screenshot_path};
 use crate::snapshot::{self, Snapshot};
 use crate::wm::{list_windows_async, window_action_async};
 
@@ -1011,10 +1010,9 @@ impl AmiceServer {
         if let Some(Err(e)) = args.crop.map(check_crop) {
             return CallToolResult::error(vec![ContentBlock::text(e)]);
         }
-        let target_path = if args.output_path.is_empty() {
-            logs_dir().join("screenshot.png")
-        } else {
-            PathBuf::from(&args.output_path)
+        let target_path = match resolve_screenshot_path(&args.output_path) {
+            Ok(p) => p,
+            Err(e) => return CallToolResult::error(vec![ContentBlock::text(e)]),
         };
         match capture_png_file_opts(&target_path, args.crop, args.max_width, Some(sock.as_str())) {
             Ok(meta) => {

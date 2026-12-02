@@ -23,7 +23,7 @@ use crate::display::{
     display_status_with_windows, launch_app, parse_command, start as display_start_inner,
     status as display_status, stop as display_stop_inner,
 };
-use crate::inspector::{RefPoint, UnifiedInspector};
+use crate::inspector::{RefState, UnifiedInspector};
 use crate::launcher::{DesktopEntry, search_applications};
 use crate::paths::{dock_config_file, get_version, logs_dir};
 use crate::snapshot::{self, Snapshot};
@@ -244,7 +244,7 @@ impl AmiceServer {
         if !by_ref && name.trim().is_empty() {
             return Err("error: provide 'ref' (from display_elements, preferred) or 'name'".to_string());
         }
-        let (cx, cy, target_name, target_role): (i32, i32, String, String) = if by_ref {
+        let (cx, cy, target_name, target_role, opened): (i32, i32, String, String, Vec<u32>) = if by_ref {
             self.resolve_ref_point(node_ref, app_opt).await?
         } else {
             let ctx = self
@@ -290,7 +290,7 @@ impl AmiceServer {
             let cy = center[1].as_i64().unwrap_or(0) as i32;
             let tname = target.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             let trole = target.get("role").and_then(Value::as_str).unwrap_or("").to_string();
-            (cx, cy, tname, trole)
+            (cx, cy, tname, trole, Vec::new())
         };
 
         let res = match norm_act {
@@ -354,6 +354,10 @@ impl AmiceServer {
                 out.push_str(" [submit]");
             }
         }
+        if !opened.is_empty() {
+            let list: Vec<String> = opened.iter().map(|o| format!("e{o}")).collect();
+            let _ = write!(out, " · opened {} first", list.join(" › "));
+        }
         if with_changes {
             if let Some(diff) = self.read_after_action(app_opt, 220, true, false).await {
                 let _ = write!(out, "\n{diff}");
@@ -364,12 +368,13 @@ impl AmiceServer {
         Ok(out)
     }
 
-    /// Resolve a snapshot ref to its live desktop point, name, and role.
+    /// Resolve a snapshot ref to its live desktop point, name and role. A ref inside a closed
+    /// menu or collapsed section is revealed first by clicking its openers, outermost first.
     async fn resolve_ref_point(
         &self,
         node_ref: &str,
         app: Option<&str>,
-    ) -> Result<(i32, i32, String, String), String> {
+    ) -> Result<(i32, i32, String, String, Vec<u32>), String> {
         let Some(r) = snapshot::parse_ref(node_ref) else {
             return Err(format!(
                 "error: '{node_ref}' is not a ref · use a ref such as e34 from display_elements"
@@ -377,23 +382,96 @@ impl AmiceServer {
         };
         let known = {
             let g = self.snap.lock().await;
-            g.as_ref()
-                .and_then(|s| s.find_ref(r).map(|n| (n.name.clone(), n.role.clone(), n.screen, s.native)))
+            g.as_ref().map(|s| (s.native, s.find_ref(r).map(|n| (n.name.clone(), n.role.clone(), n.screen))))
         };
-        let (name, role, screen, native) = known.unwrap_or_default();
+        let (native, (name, role, screen)) = match known {
+            Some((nat, Some(info))) => (nat, info),
+            Some((nat, None)) => (nat, Default::default()),
+            None => (false, Default::default()),
+        };
+        let mut opened: Vec<u32> = Vec::new();
         if !native {
-            match self.inspector.ref_point(r, app).await {
-                RefPoint::Found(p) => return Ok((p[0], p[1], name, role)),
-                RefPoint::Stale => {
-                    return Err(format!(
-                        "error: e{r} is no longer on the page · call display_elements to get fresh refs"
-                    ));
+            let mut waited = false;
+            let mut no_browser = false;
+            for _ in 0..8 {
+                match self.inspector.probe_ref(r, app).await {
+                    RefState::Visible(p) => {
+                        if !p.by.is_empty() {
+                            return Err(format!(
+                                "error: e{r} \"{}\" is covered by {} · dismiss it first, or force the click with at:[{},{}]",
+                                snapshot::clip(&name, 40),
+                                p.by,
+                                p.point[0],
+                                p.point[1]
+                            ));
+                        }
+                        return Ok((p.point[0], p.point[1], name, role, opened));
+                    }
+                    RefState::Gone => {
+                        return Err(format!(
+                            "error: e{r} is no longer on the page · call display_elements to get fresh refs"
+                        ));
+                    }
+                    RefState::NoBrowser => {
+                        no_browser = true;
+                        break;
+                    }
+                    RefState::Hidden => {
+                        let chain = self.inspector.opener_chain(r);
+                        if chain.is_empty() {
+                            return Err(format!(
+                                "error: e{r} is hidden and its opener is unknown · open its menu or section first, then call display_elements"
+                            ));
+                        }
+                        let Some(sock) = active_socket() else {
+                            return Err(not_running_text("display_act"));
+                        };
+                        let mut clicked = false;
+                        for &o in chain.iter().rev() {
+                            if opened.contains(&o) {
+                                continue;
+                            }
+                            if let RefState::Visible(op) = self.inspector.probe_ref(o, app).await {
+                                if op.expanded == Some(true) {
+                                    continue;
+                                }
+                                if !op.by.is_empty() {
+                                    return Err(format!(
+                                        "error: e{o} (opens e{r}) is covered by {} · dismiss it first",
+                                        op.by
+                                    ));
+                                }
+                                pointer_click("left", Some(op.point[0]), Some(op.point[1]), Some(sock.as_str()))
+                                    .map_err(|e| format!("error: {e}"))?;
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                opened.push(o);
+                                clicked = true;
+                                break;
+                            }
+                        }
+                        if !clicked {
+                            if !opened.is_empty() && !waited {
+                                waited = true;
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                                continue;
+                            }
+                            let list: Vec<String> = chain.iter().map(|o| format!("e{o}")).collect();
+                            return Err(format!(
+                                "error: e{r} stays hidden · its openers ({}) cannot be clicked now",
+                                list.join(", ")
+                            ));
+                        }
+                    }
                 }
-                RefPoint::NoBrowser => {}
+            }
+            if !no_browser {
+                return Err(format!(
+                    "error: e{r} stays hidden · open its menu or section first, then call display_elements"
+                ));
             }
         }
         match screen {
-            Some(p) => Ok((p[0], p[1], name, role)),
+            Some(p) => Ok((p[0], p[1], name, role, opened)),
             None => Err(format!(
                 "error: unknown ref e{r} · call display_elements first"
             )),

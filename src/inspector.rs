@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -8,7 +10,7 @@ use crate::atspi_client::{
     dump_ui_tree_capped as atspi_dump_ui_tree_capped, find_elements as atspi_find_elements,
     pids_related,
 };
-use crate::cdp::CdpClient;
+use crate::cdp::{CdpClient, RefLookup};
 use crate::colors::annotate_elements_and_layout;
 use crate::display::{current_socket, status as display_status};
 use crate::snapshot::Snapshot;
@@ -74,21 +76,47 @@ fn pid_of(w: &Value) -> Option<u32> {
     w.get("pid").and_then(Value::as_u64).map(|p| p as u32)
 }
 
-/// Result of resolving a snapshot ref to a clickable point.
-pub enum RefPoint {
-    Found([i32; 2]),
-    Stale,
+/// A ref that is currently on screen.
+pub struct RefProbe {
+    pub point: [i32; 2],
+    /// What sits on top of it ("" when nothing does).
+    pub by: String,
+    /// `aria-expanded` / `<details>` state when the element has one.
+    pub expanded: Option<bool>,
+}
+
+pub enum RefState {
+    Visible(RefProbe),
+    /// Exists but has no box: inside a closed menu or collapsed section.
+    Hidden,
+    Gone,
     NoBrowser,
+}
+
+fn ref_floor_path() -> std::path::PathBuf {
+    crate::paths::runtime_dir().join("amice").join("ref_floor")
 }
 
 pub struct UnifiedInspector {
     cdp: Arc<Mutex<Option<CdpClient>>>,
+    /// Next unused snapshot ref. Persisted under `$XDG_RUNTIME_DIR/amice/ref_floor` so restarts
+    /// don't reset refs while a browser page remains open and later navigates.
+    ref_floor: AtomicU32,
+    /// element ref -> ref of the control that reveals it; survives across snapshots.
+    openers: std::sync::Mutex<HashMap<u32, u32>>,
 }
 
 impl UnifiedInspector {
     pub fn new() -> Self {
+        let initial = std::fs::read_to_string(ref_floor_path())
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(1);
         Self {
             cdp: Arc::new(Mutex::new(None)),
+            ref_floor: AtomicU32::new(initial),
+            openers: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -455,8 +483,27 @@ impl UnifiedInspector {
             .await
         {
             let client = self.ensure_cdp_for_port(port).await;
-            if let Ok(v) = client.snapshot(include_text, include_colors).await {
+            let base = self.ref_floor.load(Ordering::Relaxed);
+            if let Ok(v) = client.snapshot(include_text, include_colors, base).await {
                 let mut snap = Snapshot::from_page(&v, &label, req_app, include_text)?;
+                if !snap.openers.is_empty() {
+                    let mut g = self.openers.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.len() > 50_000 {
+                        g.clear();
+                    }
+                    g.extend(snap.openers.iter().copied());
+                }
+                if let Some(max) = snap.nodes.iter().map(|n| n.r).max() {
+                    let next = max.saturating_add(1);
+                    let prev = self.ref_floor.fetch_max(next, Ordering::Relaxed);
+                    if next > prev {
+                        let path = ref_floor_path();
+                        if let Some(p) = path.parent() {
+                            let _ = std::fs::create_dir_all(p);
+                        }
+                        let _ = std::fs::write(&path, next.to_string());
+                    }
+                }
                 match client.viewport_metrics().await {
                     Some(m) => {
                         let o = if win.is_null() { [0.0, 0.0] } else { page_origin(&win, m) };
@@ -501,7 +548,14 @@ impl UnifiedInspector {
     }
 
     /// Resolve a browser snapshot ref to a point on screen, scrolling to it if needed.
-    pub async fn ref_point(&self, r: u32, app_name: Option<&str>) -> RefPoint {
+    /// Controls that must be opened to reveal `r`, nearest first.
+    pub fn opener_chain(&self, r: u32) -> Vec<u32> {
+        let g = self.openers.lock().unwrap_or_else(|e| e.into_inner());
+        crate::snapshot::opener_chain(&g, r)
+    }
+
+    /// Where a browser snapshot ref is now (scrolling it into view if needed).
+    pub async fn probe_ref(&self, r: u32, app_name: Option<&str>) -> RefState {
         let ctx = self.resolve_window_context(app_name).await;
         let win = ctx.get("window").cloned().unwrap_or(Value::Null);
         let eff_app = ctx.get("effective_app").and_then(Value::as_str).map(ToString::to_string);
@@ -513,22 +567,25 @@ impl UnifiedInspector {
             None => self.get_any_cdp_client().await,
         };
         let Some(client) = client else {
-            return RefPoint::NoBrowser;
+            return RefState::NoBrowser;
         };
-        let Some(c) = client.scroll_ref_into_view(r).await else {
-            return RefPoint::Stale;
-        };
-        let point = match client.viewport_metrics().await {
-            Some(m) => {
-                let o = page_origin(&ctx["window"], m);
-                [0, 1].map(|i| (o[i] + c[i] as f64 * m[0]).round() as i32)
+        match client.scroll_ref_into_view(r).await {
+            RefLookup::Gone => RefState::Gone,
+            RefLookup::Hidden => RefState::Hidden,
+            RefLookup::At { point: c, by, expanded } => {
+                let point = match client.viewport_metrics().await {
+                    Some(m) => {
+                        let o = page_origin(&ctx["window"], m);
+                        [0, 1].map(|i| (o[i] + c[i] as f64 * m[0]).round() as i32)
+                    }
+                    None => {
+                        let o = origin_of(&ctx);
+                        [c[0] + o[0], c[1] + o[1]]
+                    }
+                };
+                RefState::Visible(RefProbe { point, by, expanded })
             }
-            None => {
-                let o = origin_of(&ctx);
-                [c[0] + o[0], c[1] + o[1]]
-            }
-        };
-        RefPoint::Found(point)
+        }
     }
 
     pub async fn scroll_into_view(&self, element: &mut Value, app_name: Option<&str>) -> Option<[i32; 2]> {

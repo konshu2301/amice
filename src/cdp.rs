@@ -309,6 +309,40 @@ const CSS_COLOR_HELPERS_JS: &str = r##"
     }
 "##;
 
+const HIT_HELPERS_JS: &str = r##"
+    function _hitAt(root, x, y) {
+        let t = root.elementFromPoint(x, y);
+        while (t) {
+            if (t.shadowRoot) {
+                const s = t.shadowRoot.elementFromPoint(x, y);
+                if (s && s !== t) { t = s; continue; }
+            }
+            if (t.tagName === 'IFRAME') {
+                try {
+                    const idoc = t.contentDocument;
+                    if (idoc) {
+                        const r = t.getBoundingClientRect();
+                        const st = (t.ownerDocument.defaultView || window).getComputedStyle(t);
+                        x -= r.left + (parseFloat(st.borderLeftWidth) || 0) + (parseFloat(st.paddingLeft) || 0);
+                        y -= r.top + (parseFloat(st.borderTopWidth) || 0) + (parseFloat(st.paddingTop) || 0);
+                        const inner = idoc.elementFromPoint(x, y);
+                        if (inner) { t = inner; continue; }
+                    }
+                } catch (e) {}
+            }
+            break;
+        }
+        return t;
+    }
+    function _coveredBy(el, t) {
+        if (!t) return false;
+        for (let n = t; n; n = n.parentNode || n.host) {
+            if (n === el || n.control === el || (el.labels && Array.from(el.labels).includes(n))) return false;
+        }
+        return true;
+    }
+"##;
+
 /// Walks the page once and returns its accessible tree as compact rows, in document order:
 /// `[ref, parentRow, role, name, flags, level, x, y, w, h, vis, value]`.
 /// Only actions, headings, landmarks, alerts and lists are kept (plus prose blocks when `text=true`);
@@ -318,12 +352,15 @@ pub const SNAPSHOT_JS: &str = r##"
     const W = window, D = document;
     const INCLUDE_TEXT = /*__INCLUDE_TEXT__*/false;
     const INCLUDE_COLORS = /*__INCLUDE_COLORS__*/false;
-    if (!W.__amice) W.__amice = { doc: Math.random().toString(36).slice(2, 8), next: 1 };
+    const REF_BASE = /*__REF_BASE__*/1;
+    if (!W.__amice) W.__amice = { doc: Math.random().toString(36).slice(2, 8), next: REF_BASE };
+    else if (W.__amice.next < REF_BASE) W.__amice.next = REF_BASE;
     const A = W.__amice;
     const vh = W.innerHeight || D.documentElement.clientHeight;
     const vw = W.innerWidth || D.documentElement.clientWidth;
     const MAXN = 20000;
     const rows = [];
+    const openers = [];
     let trunc = false;
 
     const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'LINK', 'SVG']);
@@ -412,10 +449,12 @@ pub const SNAPSHOT_JS: &str = r##"
     }
 
     function ariaName(el) {
+        const doc = el.ownerDocument || D;
+        const root = el.getRootNode ? el.getRootNode() : doc;
         const lb = el.getAttribute('aria-labelledby');
         if (lb) {
             const t = lb.split(/\s+/).map(id => {
-                const x = D.getElementById(id);
+                const x = (root.getElementById && root.getElementById(id)) || doc.getElementById(id);
                 return x ? (x.innerText || x.textContent || '') : '';
             }).join(' ');
             if (t.trim()) return clip(t, 100);
@@ -517,11 +556,52 @@ pub const SNAPSHOT_JS: &str = r##"
         return null;
     }
 
-    function walk(el, parentIdx, inInter, inText, parentPtr, depth) {
+    // Which control reveals this element? details>summary, aria-controls, or a menu labelled by a button.
+    const CTL_BY_ROOT = new WeakMap();
+    function ctlFor(root) {
+        let m = CTL_BY_ROOT.get(root);
+        if (!m) {
+            m = new Map();
+            if (root.querySelectorAll) {
+                for (const c of root.querySelectorAll('[aria-controls]')) {
+                    for (const id of (c.getAttribute('aria-controls') || '').split(/\s+/)) {
+                        if (id && !m.has(id)) m.set(id, c);
+                    }
+                }
+            }
+            CTL_BY_ROOT.set(root, m);
+        }
+        return m;
+    }
+    function openerElOf(el) {
+        const doc = el.ownerDocument || D;
+        const root = el.getRootNode ? el.getRootNode() : doc;
+        const ctl = ctlFor(root);
+        for (let n = el, i = 0; n && i < 12; n = n.parentElement, i++) {
+            if (n.tagName === 'DETAILS' && !(el.tagName === 'SUMMARY' && el.parentElement === n)) {
+                const sm = n.querySelector(':scope > summary');
+                if (sm && sm !== el) return sm;
+            }
+            if (n.id && ctl.has(n.id)) {
+                const c = ctl.get(n.id);
+                if (c !== el) return c;
+            }
+            const lb = n !== el && n.getAttribute ? n.getAttribute('aria-labelledby') : null;
+            if (lb && /^(menu|listbox|tree|dialog)$/.test(n.getAttribute('role') || '')) {
+                const id = lb.split(/\s+/)[0];
+                const c = (root.getElementById && root.getElementById(id)) || doc.getElementById(id);
+                if (c && c !== el && (c.hasAttribute('aria-haspopup') || c.hasAttribute('aria-expanded'))) return c;
+            }
+        }
+        return null;
+    }
+
+    function walk(el, parentIdx, inInter, inText, parentPtr, depth, ox, oy, cx0, cy0, cx1, cy1) {
         if (rows.length >= MAXN) { trunc = true; return; }
         if (depth > 400 || el.nodeType !== 1 || SKIP.has(el.tagName.toUpperCase())) return;
         if (el.getAttribute('aria-hidden') === 'true') return;
-        const st = W.getComputedStyle(el);
+        const doc = el.ownerDocument || D;
+        const st = (doc.defaultView || W).getComputedStyle(el);
         if (st.display === 'none') return;
         const tag = el.tagName;
         const ptr = st.cursor === 'pointer';
@@ -529,7 +609,8 @@ pub const SNAPSHOT_JS: &str = r##"
 
         if (!inInter) {
             let role = roleOf(el, inText);
-            if (!role && tag !== 'BODY' && tag !== 'HTML' && !(tag === 'LABEL' && el.control) &&
+            if (!role && tag !== 'BODY' && tag !== 'HTML' && tag !== 'IFRAME' &&
+                !(tag === 'LABEL' && el.control) &&
                 (el.hasAttribute('onclick') || el.tabIndex >= 0 || (ptr && !parentPtr)) &&
                 !el.querySelector(INTER_SEL)) {
                 role = 'clickable';
@@ -569,7 +650,15 @@ pub const SNAPSHOT_JS: &str = r##"
                         if (cur && cur !== 'false' && role === 'link') flags.push('current');
                         if (el.required === true || el.getAttribute('aria-required') === 'true') flags.push('required');
                         if (el.getAttribute('aria-invalid') === 'true') flags.push('invalid');
-                        if (D.activeElement === el) flags.push('focused');
+                        const root = el.getRootNode ? el.getRootNode() : doc;
+                        if ((root.activeElement || doc.activeElement) === el) flags.push('focused');
+                        const ax = rect.left + ox, ay = rect.top + oy, ar = rect.right + ox, ab = rect.bottom + oy;
+                        if (INTER.has(role) && rect.width > 4 && rect.height > 4 &&
+                            ab > cy0 && ay < cy1 && ar > cx0 && ax < cx1) {
+                            const px = Math.min(Math.max(ax + rect.width / 2, cx0), cx1 - 1);
+                            const py = Math.min(Math.max(ay + rect.height / 2, cy0), cy1 - 1);
+                            if (_coveredBy(el, _hitAt(D, px, py))) flags.push('covered');
+                        }
                         let value = '';
                         if (FIELD.has(role)) {
                             if (tag === 'SELECT') value = clip(el.selectedIndex >= 0 && el.options[el.selectedIndex] ? el.options[el.selectedIndex].text : '', 40);
@@ -580,8 +669,8 @@ pub const SNAPSHOT_JS: &str = r##"
                         const level = role === 'heading'
                             ? (tag.length === 2 && tag[0] === 'H' ? Number(tag[1]) : (Number(el.getAttribute('aria-level')) || 2))
                             : 0;
-                        const vis = rect.bottom <= 0 ? 1
-                            : (rect.top >= vh || rect.right <= 0 || rect.left >= vw) ? 2 : 0;
+                        const vis = ab <= cy0 ? 1
+                            : (ay >= cy1 || ar <= cx0 || ax >= cx1) ? 2 : 0;
                         let col = '';
                         if (INCLUDE_COLORS && role !== 'prose') {
                             const c = _extractCssColors(el, st);
@@ -589,11 +678,12 @@ pub const SNAPSHOT_JS: &str = r##"
                         }
                         rows.push(INCLUDE_COLORS
                             ? [ref, parentIdx, role, name, flags.join(' '), level,
-                                Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height),
+                                Math.round(ax), Math.round(ay), Math.round(rect.width), Math.round(rect.height),
                                 vis, value, col]
                             : [ref, parentIdx, role, name, flags.join(' '), level,
-                                Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height),
+                                Math.round(ax), Math.round(ay), Math.round(rect.width), Math.round(rect.height),
                                 vis, value]);
+                        { const opEl = openerElOf(el); if (opEl) openers.push([ref, opEl]); }
                         myIdx = rows.length - 1;
                         nowInter = isInter;
                         if (role === 'prose') nowText = true;
@@ -603,12 +693,27 @@ pub const SNAPSHOT_JS: &str = r##"
         }
         if (nowInter && myIdx !== parentIdx) return;   // do not descend into an emitted action
         if (el.shadowRoot) {
-            for (const c of el.shadowRoot.children) walk(c, myIdx, nowInter, nowText, ptr, depth + 1);
+            for (const c of el.shadowRoot.children) walk(c, myIdx, nowInter, nowText, ptr, depth + 1, ox, oy, cx0, cy0, cx1, cy1);
         }
-        for (const c of el.children) walk(c, myIdx, nowInter, nowText, ptr, depth + 1);
+        for (const c of el.children) walk(c, myIdx, nowInter, nowText, ptr, depth + 1, ox, oy, cx0, cy0, cx1, cy1);
+        if (tag === 'IFRAME') {
+            try {
+                const idoc = el.contentDocument;
+                const iroot = idoc && (idoc.body || idoc.documentElement);
+                if (iroot) {
+                    const ir = el.getBoundingClientRect();
+                    const ix = ox + ir.left + (parseFloat(st.borderLeftWidth) || 0) + (parseFloat(st.paddingLeft) || 0);
+                    const iy = oy + ir.top + (parseFloat(st.borderTopWidth) || 0) + (parseFloat(st.paddingTop) || 0);
+                    const iw = idoc.defaultView ? idoc.defaultView.innerWidth : el.clientWidth;
+                    const ih = idoc.defaultView ? idoc.defaultView.innerHeight : el.clientHeight;
+                    walk(iroot, myIdx, nowInter, nowText, ptr, depth + 1, ix, iy,
+                         Math.max(cx0, ix), Math.max(cy0, iy), Math.min(cx1, ix + iw), Math.min(cy1, iy + ih));
+                }
+            } catch (e) {}
+        }
     }
 
-    walk(D.body || D.documentElement, -1, false, false, false, 0);
+    walk(D.body || D.documentElement, -1, false, false, false, 0, 0, 0, 0, 0, vw, vh);
 
     let modal = null;
     const m = D.querySelector('dialog[open], [aria-modal="true"]');
@@ -617,13 +722,102 @@ pub const SNAPSHOT_JS: &str = r##"
     const out = {
         doc: A.doc, url: location.href, title: D.title || '', w: vw, h: vh,
         sy: Math.round(W.scrollY || 0), sh: Math.round(D.documentElement.scrollHeight || 0),
-        modal: modal, trunc: trunc, n: rows
+        modal: modal, trunc: trunc, op: openers.map(([r, o]) => [r, o.__amiceRef || 0]).filter(([, o]) => o), n: rows
     };
     if (INCLUDE_COLORS) out.layout = _extractLayoutColors();
     return out;
+    /*__HIT_HELPERS__*/
     /*__COLOR_HELPERS__*/
 })()
 "##;
+
+/// Finds the element for a snapshot ref (`__REF__`), scrolls it into view if needed and
+/// returns `[x, y, coveredBy]` in CSS px, or null if it is gone.
+const RESOLVE_REF_JS: &str = r##"
+(() => {
+    function frameOffset(f) {
+        const r = f.getBoundingClientRect();
+        const st = (f.ownerDocument.defaultView || window).getComputedStyle(f);
+        return [
+            r.left + (parseFloat(st.borderLeftWidth) || 0) + (parseFloat(st.paddingLeft) || 0),
+            r.top + (parseFloat(st.borderTopWidth) || 0) + (parseFloat(st.paddingTop) || 0)
+        ];
+    }
+    function findRef(root, sel) {
+        const hit = root.querySelector(sel);
+        if (hit) return { el: hit, frames: [] };
+        for (const n of root.querySelectorAll('*')) {
+            if (n.shadowRoot) { const r = findRef(n.shadowRoot, sel); if (r) return r; }
+            if (n.tagName === 'IFRAME') {
+                try {
+                    if (n.contentDocument) {
+                        const r = findRef(n.contentDocument, sel);
+                        if (r) { r.frames.push(n); return r; }
+                    }
+                } catch (e) {}
+            }
+        }
+        return null;
+    }
+    const found = findRef(document, '[data-amice-ref="__REF__"]');
+    if (!found) return null;
+    let el = found.el;
+    const frames = found.frames.reverse();
+    let b = el.getBoundingClientRect();
+    if ((b.width <= 4 || b.height <= 4) && el.labels && el.labels.length > 0) {
+        const lbl = Array.from(el.labels).find(l => {
+            const lb = l.getBoundingClientRect();
+            return lb.width > 0 && lb.height > 0;
+        });
+        if (lbl) { el = lbl; b = el.getBoundingClientRect(); }
+    }
+    if (b.width <= 0 || b.height <= 0) return 'hidden';
+    // closed <details>, content-visibility:hidden, visibility:hidden: a box exists but nothing is rendered
+    if (el.checkVisibility && !el.checkVisibility({checkVisibilityCSS: true})) return 'hidden';
+    for (const f of frames) {
+        if (f.checkVisibility && !f.checkVisibility({checkVisibilityCSS: true})) return 'hidden';
+        const fr = f.getBoundingClientRect();
+        const fw = f.ownerDocument.defaultView || window;
+        if (fr.top < 0 || fr.bottom > fw.innerHeight || fr.left < 0 || fr.right > fw.innerWidth) {
+            f.scrollIntoView({behavior: 'instant', block: 'center', inline: 'center'});
+        }
+    }
+    const ewin = el.ownerDocument.defaultView || window;
+    if (b.top < 0 || b.bottom > ewin.innerHeight || b.left < 0 || b.right > ewin.innerWidth) {
+        el.scrollIntoView({behavior: 'instant', block: 'center', inline: 'center'});
+        b = el.getBoundingClientRect();
+    }
+    if (b.width <= 0 || b.height <= 0) return 'hidden';
+    let ox = 0, oy = 0;
+    for (const f of frames) { const d = frameOffset(f); ox += d[0]; oy += d[1]; }
+    const vh = window.innerHeight, vw = window.innerWidth;
+    const cx = Math.round(b.left + ox + b.width / 2), cy = Math.round(b.top + oy + b.height / 2);
+    let by = '';
+    const t = (cx >= 0 && cy >= 0 && cx < vw && cy < vh) ? _hitAt(document, cx, cy) : null;
+    if (_coveredBy(el, t)) {
+        const nm = String((t.getAttribute && t.getAttribute('aria-label')) || t.innerText || t.className || '')
+            .replace(/\s+/g, ' ').trim().slice(0, 40).split('"').join('');
+        by = (t.tagName ? t.tagName.toLowerCase() : 'element') + (nm ? ' ' + nm : '');
+    }
+    let exp = el.getAttribute('aria-expanded');
+    if (exp === null && el.tagName === 'SUMMARY' && el.parentElement && el.parentElement.tagName === 'DETAILS') {
+        exp = el.parentElement.open ? 'true' : 'false';
+    } else if (exp === null && el.tagName === 'INPUT' && el.type === 'checkbox' && el.getAttribute('role') === 'button') {
+        exp = el.checked ? 'true' : 'false';
+    }
+    return [cx, cy, by, exp === 'true' ? '1' : exp === 'false' ? '0' : ''];
+    /*__HIT_HELPERS__*/
+})()
+"##;
+
+/// Result of looking a snapshot ref up in the live page.
+pub enum RefLookup {
+    /// No element carries this ref any more.
+    Gone,
+    /// The element exists but has no box (closed menu, collapsed section).
+    Hidden,
+    At { point: [i32; 2], by: String, expanded: Option<bool> },
+}
 
 #[derive(Clone, Debug)]
 pub struct CdpClient {
@@ -936,8 +1130,15 @@ impl CdpClient {
     }
 
     /// The whole page as compact rows (see `SNAPSHOT_JS`).
-    pub async fn snapshot(&self, include_text: bool, include_colors: bool) -> Result<Value, String> {
-        let mut script = SNAPSHOT_JS.to_string();
+    pub async fn snapshot(
+        &self,
+        include_text: bool,
+        include_colors: bool,
+        ref_base: u32,
+    ) -> Result<Value, String> {
+        let mut script = SNAPSHOT_JS
+            .replacen("/*__REF_BASE__*/1", &ref_base.max(1).to_string(), 1)
+            .replacen("/*__HIT_HELPERS__*/", HIT_HELPERS_JS, 1);
         if include_text {
             script = script.replacen("/*__INCLUDE_TEXT__*/false", "true", 1);
         }
@@ -970,40 +1171,32 @@ impl CdpClient {
         }
     }
 
-    /// Centre of the element with this snapshot ref, scrolling it into view only if needed.
-    /// `None` when the element is gone or hidden (stale ref).
-    pub async fn scroll_ref_into_view(&self, r: u32) -> Option<[i32; 2]> {
-        let script = format!(
-            "(() => {{
-                let el = document.querySelector('[data-amice-ref=\"{r}\"]');
-                if (!el) return null;
-                let b = el.getBoundingClientRect();
-                if ((b.width <= 4 || b.height <= 4) && el.labels && el.labels.length > 0) {{
-                    const lbl = Array.from(el.labels).find(l => {{
-                        const lb = l.getBoundingClientRect();
-                        return lb.width > 0 && lb.height > 0;
-                    }});
-                    if (lbl) {{
-                        el = lbl;
-                        b = el.getBoundingClientRect();
-                    }}
-                }}
-                if (b.width <= 0 || b.height <= 0) return null;
-                const vh = window.innerHeight, vw = window.innerWidth;
-                if (b.top < 0 || b.bottom > vh || b.left < 0 || b.right > vw) {{
-                    el.scrollIntoView({{behavior: 'instant', block: 'center', inline: 'center'}});
-                    b = el.getBoundingClientRect();
-                }}
-                if (b.width <= 0 || b.height <= 0) return null;
-                return [Math.round(b.left + b.width / 2), Math.round(b.top + b.height / 2)];
-            }})()"
-        );
-        let val = self.evaluate(&script, None).await.ok()?;
-        let arr = val.as_array()?;
-        if arr.len() == 2 {
-            Some([arr[0].as_i64()? as i32, arr[1].as_i64()? as i32])
-        } else {
-            None
+    /// Look up the element for a snapshot ref: where it is (scrolled into view if needed), what
+    /// covers it, whether it is expanded, or whether it is hidden / gone.
+    pub async fn scroll_ref_into_view(&self, r: u32) -> RefLookup {
+        let script = RESOLVE_REF_JS
+            .replacen("/*__HIT_HELPERS__*/", HIT_HELPERS_JS, 1)
+            .replace("__REF__", &r.to_string());
+        let Ok(val) = self.evaluate(&script, None).await else {
+            return RefLookup::Gone;
+        };
+        if val.as_str() == Some("hidden") {
+            return RefLookup::Hidden;
+        }
+        let Some(arr) = val.as_array().filter(|a| a.len() >= 3) else {
+            return RefLookup::Gone;
+        };
+        let (Some(x), Some(y)) = (arr[0].as_i64(), arr[1].as_i64()) else {
+            return RefLookup::Gone;
+        };
+        RefLookup::At {
+            point: [x as i32, y as i32],
+            by: arr[2].as_str().unwrap_or("").to_string(),
+            expanded: match arr.get(3).and_then(Value::as_str) {
+                Some("1") => Some(true),
+                Some("0") => Some(false),
+                _ => None,
+            },
         }
     }
 

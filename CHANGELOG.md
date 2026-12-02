@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-02
+
 - `display_act` steps: `at:[x,y]`, `to:[x,y]`, `scroll:[dx,dy]` replace `x/y/x2/y2/dx/dy` in the schema (old flat fields, `close` and `steps` are still accepted but hidden). Tool and instruction text no longer repeats field descriptions.
 
 - Native trees drop a label that only repeats its button's name (Calculator: 62 → 41 elements). `display_elements` is marked read-only. Zero-match `find` and app searches now give a hint.

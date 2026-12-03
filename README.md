@@ -2,6 +2,8 @@
 
 **A Universal, Sandbox-Preserving Agent-Desktop Runtime Environment — Single Pure-Rust Binary (`amice`) Combining the Control Plane, MCP Server, and Nested Wayland Compositor.**
 
+> **Status: alpha prototype.** Works end to end on the author's machine, but it has no integration tests or CI, no hardened sandbox, and has not been tested across distros or GPUs. Not for production use, sensitive data, or untrusted agents. Expect breaking changes before 1.0.
+
 ---
 
 ## Overview

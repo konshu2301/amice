@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ## [Unreleased]
 
+### Security
+- **Screenshot Path Restriction (`src/paths.rs`, `src/mcp_server.rs`)**: `output_path` must end in `.png`, rejects `..` and symlink targets, sends relative paths to `storage/logs`, and only allows absolute paths under logs or the temp dir. The deepest existing ancestor is canonicalized and the verified real path is used.
+- **No Zero-Key Keyring (`src/display.rs`)**: `keyring_secret` now fails if `/dev/urandom` fails or the secret cannot be saved, instead of falling back to 32 zero bytes.
+- **Safe `shell_join` Quoting (`src/display.rs`)**: Single-quotes every character that is not inert, so `&`, `;`, `|`, `*`, `~`, backticks and `#` can no longer slip through.
+
+### Fixed
+- **Process Reaping (`src/display.rs`)**: Helper, a11y and compositor children are now reaped, so they no longer linger as zombies under `amice mcp`.
+- **Auto-Cleanup on Desk Exit (`src/display.rs`)**: When the desk exits on its own (window closed, crash, kill), the helpers (dbus, keyring, notify, a11y), state file and sockets are torn down as `stop` would.
+- **Font Errors (`src/desk/ui.rs`)**: A missing or invalid TTF font now prints a clear error and exits instead of panicking.
+
+### Changed
+- Updated `pin-project-lite` to 0.2.19 (0.2.18 was yanked); applied `cargo clippy --fix` (style only).
+
 ## [0.4.9] - 2026-12-02
 
 ### Security

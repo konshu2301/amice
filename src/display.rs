@@ -1222,6 +1222,27 @@ mod hardening_tests {
     }
 
     #[test]
+    fn shell_join_round_trips_random_args() {
+        // Deterministic xorshift fuzz over shell-hostile characters.
+        const CH: &[u8] = b"ab ;&|*~`#$()<>\\\"'!?[]{}%^=+,:@/.-_\t";
+        let mut x: u64 = 0x9E3779B97F4A7C15;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..200 {
+            let arg: String = (0..(next() % 12) as usize)
+                .map(|_| CH[(next() as usize) % CH.len()] as char)
+                .collect();
+            let args = s(&["printf", "%s", &arg]);
+            let out = Command::new("sh").arg("-c").arg(shell_join(&args)).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), arg, "arg {arg:?}");
+        }
+    }
+
+    #[test]
     fn keyring_secret_is_random_persisted_and_private() {
         let dir = std::env::temp_dir().join(format!("amice-kr-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

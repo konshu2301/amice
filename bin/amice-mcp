@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# amice v0.4.0 stdio MCP entrypoint (pure-Rust control plane & nested desktop, auto-builds if missing).
+# amice stdio MCP entrypoint (pure-Rust control plane & nested desktop, auto-builds if missing).
 
 set -euo pipefail
 

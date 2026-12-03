@@ -104,6 +104,21 @@ fn reap(mut child: Child) {
     });
 }
 
+/// Reap the compositor, and when it exits on its own (window closed, crash, kill)
+/// tear down the helpers and state it left behind, exactly like `stop()`.
+fn reap_desk(mut child: Child, pid: u32) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let current = fs::read_to_string(state_file())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|d| d["pid"].as_u64());
+        if current == Some(u64::from(pid)) {
+            let _ = stop();
+        }
+    });
+}
+
 fn spawn_helper(cmd: &mut Command, name: &str, settle_ms: u64) -> Result<u32, String> {
     spawn_helper_with_stdin(cmd, name, settle_ms, None)
 }
@@ -753,7 +768,7 @@ pub fn start(command: Option<Vec<String>>, session_id: Option<&str>) -> Value {
     update_bus_activation_env(&bus_addr, &sock, a11y_addr);
 
     let comp_pid = child.id();
-    reap(child);
+    reap_desk(child, comp_pid);
     let state = json!({
         "pid": comp_pid,
         "compositor": comp_name,

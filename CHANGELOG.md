@@ -18,6 +18,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - **Font Errors (`src/desk/ui.rs`)**: A missing or invalid TTF font now prints a clear error and exits instead of panicking.
 
 ### Changed
+- Added a proprietary `LICENSE` and `license-file`/`publish = false` in `Cargo.toml`.
 - Updated `pin-project-lite` to 0.2.19 (0.2.18 was yanked); applied `cargo clippy --fix` (style only).
 
 ## [0.4.8] - 2026-12-02

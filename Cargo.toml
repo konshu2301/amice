@@ -1,6 +1,8 @@
 [package]
 name = "amice"
 version = "0.4.9"
+license-file = "LICENSE"
+publish = false
 edition = "2024"
 description = "Nested Wayland desktop for agents, with its MCP control server"
 

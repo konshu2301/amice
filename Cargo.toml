@@ -1,6 +1,6 @@
 [package]
 name = "amice"
-version = "0.4.9"
+version = "0.4.10"
 license-file = "LICENSE"
 publish = false
 edition = "2024"

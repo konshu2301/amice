@@ -1097,7 +1097,7 @@ pub fn load_pointer_svg(_size: u32) -> Option<(Pixmap, i32, i32)> {
 }
 
 fn draw_fallback_icon(label: &str, size: u32) -> Pixmap {
-    let mut pixmap = Pixmap::new(size, size).unwrap();
+    let mut pixmap = super::ui::pixmap_or_blank(size, size);
     let s = size as f32;
     let mut pb = PathBuilder::new();
     let r = s * 0.22;
@@ -1123,7 +1123,7 @@ fn draw_fallback_icon(label: &str, size: u32) -> Pixmap {
 }
 
 fn draw_nine_dots_icon(size: u32) -> Pixmap {
-    let mut pixmap = Pixmap::new(size, size).unwrap();
+    let mut pixmap = super::ui::pixmap_or_blank(size, size);
     let s = size as f32;
     let mut paint = Paint::default();
     paint.set_color_rgba8(226, 232, 240, 245);

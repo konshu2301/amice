@@ -14,6 +14,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ### Fixed
 - **Process Reaping (`src/display.rs`)**: Helper, a11y and compositor children are now reaped, so they no longer linger as zombies under `amice mcp`.
 - **Auto-Cleanup on Desk Exit (`src/display.rs`)**: When the desk exits on its own (window closed, crash, kill), the helpers (dbus, keyring, notify, a11y), state file and sockets are torn down as `stop` would.
+- **Pixmap Allocation (`src/desk/ui.rs`, `src/desk/apps.rs`)**: Dynamic-size `Pixmap::new(..).unwrap()` calls now use `pixmap_or_blank`, which clamps to at least 1x1 and falls back to a blank 1x1 instead of panicking.
 - **Font Errors (`src/desk/ui.rs`)**: A missing or invalid TTF font now prints a clear error and exits instead of panicking.
 
 ### Changed

@@ -196,6 +196,11 @@ pub struct FontSet {
     glyphs: RefCell<HashMap<(bool, char, u16), CachedGlyph>>,
 }
 
+/// Never panic on an oversized or zero-sized surface: fall back to a 1x1 blank.
+pub(crate) fn pixmap_or_blank(w: u32, h: u32) -> Pixmap {
+    Pixmap::new(w.max(1), h.max(1)).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap"))
+}
+
 fn fatal_font(msg: &str) -> ! {
     eprintln!("amice: font error: {msg}");
     std::process::exit(1)
@@ -1021,7 +1026,7 @@ impl ShellUi {
         self.dock_size = Size::from((total_w, total_h));
         self.grid_height = (dock_top - 6).max(160);
 
-        let mut pixmap = Pixmap::new(total_w as u32, total_h as u32).unwrap();
+        let mut pixmap = pixmap_or_blank(total_w as u32, total_h as u32);
         let pill_x = ((total_w - pill_w) / 2) as f32;
         let pill_y = tip_h as f32;
 
@@ -1155,7 +1160,7 @@ impl ShellUi {
 
     fn rebuild_grid(&mut self, screen_w: i32, all_apps: &[DesktopEntry], icons: &mut IconCache) {
         let grid_h = self.grid_height.max(160);
-        let mut pixmap = Pixmap::new(screen_w as u32, grid_h as u32).unwrap();
+        let mut pixmap = pixmap_or_blank(screen_w as u32, grid_h as u32);
         self.grid_hits.clear();
         self.grid_tiles.clear();
 
@@ -1447,7 +1452,7 @@ impl SsdRenderer {
             .is_none_or(|e| e.key != key);
 
         if needs_redraw {
-            let mut pixmap = Pixmap::new(w as u32, h as u32).unwrap();
+            let mut pixmap = pixmap_or_blank(w as u32, h as u32);
             let title_bg = if activated { [12, 34, 26, 255] } else { [16, 28, 23, 255] };
             let border_col = if activated { [156, 198, 119, 255] } else { [42, 68, 54, 255] };
             let text_col = if activated { [240, 248, 242, 255] } else { [168, 196, 178, 255] };
@@ -1926,7 +1931,7 @@ impl PointerAndHudRenderer {
             let tw = fonts.measure_width(&self.hud_text, 12.5, true).min(260.0);
             let bw = (tw + 22.0).round() as i32;
             let bh = 28i32;
-            let mut pix = Pixmap::new(bw as u32, bh as u32).unwrap();
+            let mut pix = pixmap_or_blank(bw as u32, bh as u32);
             fill_round_rect(&mut pix, 0.0, 0.0, bw as f32, bh as f32, 10.0, [78, 154, 7, 240]);
             stroke_round_rect(&mut pix, [0.5, 0.5, bw as f32 - 1.0, bh as f32 - 1.0], 10.0, 1.0, [156, 198, 119, 255], false);
             fonts.draw_text(&mut pix, &self.hud_text, 11.0, 19.0, 12.5, [255, 255, 255, 255], true, Some(260.0));

@@ -3,9 +3,10 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.9] - 2026-12-02
 
 ### Security
+- **Keyring-Backed Browser Encryption (`src/launcher.rs`, `src/desk/apps.rs`, `README.md`)**: Switched Chromium/Electron launches from `--password-store=basic` to `--password-store=gnome-libsecret` against the isolated unlocked keyring under `storage/keyrings/`.
 - **Screenshot Path Restriction (`src/paths.rs`, `src/mcp_server.rs`)**: `output_path` must end in `.png`, rejects `..` and symlink targets, sends relative paths to `storage/logs`, and only allows absolute paths under logs or the temp dir. The deepest existing ancestor is canonicalized and the verified real path is used.
 - **No Zero-Key Keyring (`src/display.rs`)**: `keyring_secret` now fails if `/dev/urandom` fails or the secret cannot be saved, instead of falling back to 32 zero bytes.
 - **Safe `shell_join` Quoting (`src/display.rs`)**: Single-quotes every character that is not inert, so `&`, `;`, `|`, `*`, `~`, backticks and `#` can no longer slip through.
@@ -17,11 +18,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Changed
 - Updated `pin-project-lite` to 0.2.19 (0.2.18 was yanked); applied `cargo clippy --fix` (style only).
-
-## [0.4.9] - 2026-12-02
-
-### Security
-- **Keyring-Backed Browser Encryption (`src/launcher.rs`, `src/desk/apps.rs`, `README.md`)**: Switched Chromium/Electron launches from `--password-store=basic` to `--password-store=gnome-libsecret` against the isolated unlocked keyring under `storage/keyrings/`.
 
 ## [0.4.8] - 2026-12-02
 

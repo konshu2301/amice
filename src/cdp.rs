@@ -439,10 +439,10 @@ pub const SNAPSHOT_JS: &str = r##"
             if (tag === 'TR' && !el.querySelector('table,ul,ol')) {
                 return 'prose';
             }
-            if (tag === 'LI' && !el.closest('nav') && !el.querySelector('ul,ol,p,table')) {
+            if ((tag === 'LI' || tag === 'DIV' || tag === 'SPAN') && !el.closest('nav,h1,h2,h3,h4,h5,h6,[role=heading],[role=alert],[role=status],[role=log]') && !el.querySelector(tag === 'LI' ? 'ul,ol,p,table' : 'ul,ol,p,table,div,li,pre,section,h1,h2,h3,h4,h5,h6')) {
                 const full = (el.innerText || '').trim();
                 const linkTxt = Array.from(el.querySelectorAll('a,button')).map(x => (x.innerText || '').trim()).join('');
-                if (full && full.length > linkTxt.length + 2) return 'prose';
+                if (full && full.length > linkTxt.length + (tag === 'LI' ? 2 : /[\d:]/.test(full) ? 6 : 24)) return 'prose';
             }
         }
         return '';
@@ -504,10 +504,10 @@ pub const SNAPSHOT_JS: &str = r##"
         if (!useText) return '';
         if (role === 'prose') {
             if (tag === 'TR' && el.cells) {
-                const rowTxt = Array.from(el.cells).map(c => clip(c.innerText || c.textContent, 120)).filter(Boolean).join(' · ');
-                return clip(rowTxt, 360);
+                const rowTxt = Array.from(el.cells).map(c => clip(c.innerText || c.textContent, Infinity)).filter(Boolean).join(' · ');
+                return clip(rowTxt, Infinity);
             }
-            return clip(el.innerText || el.textContent, 360);
+            return clip(el.innerText || el.textContent, Infinity);
         }
         const inner = clip(el.innerText || el.textContent, 100);
         if (inner) return inner;
@@ -708,8 +708,8 @@ pub const SNAPSHOT_JS: &str = r##"
                     const ih = idoc.defaultView ? idoc.defaultView.innerHeight : el.clientHeight;
                     walk(iroot, myIdx, nowInter, nowText, ptr, depth + 1, ix, iy,
                          Math.max(cx0, ix), Math.max(cy0, iy), Math.min(cx1, ix + iw), Math.min(cy1, iy + ih));
-                }
-            } catch (e) {}
+                } else if (el.src && el.clientWidth > 50) trunc = true;
+            } catch (e) { trunc = true; }
         }
     }
 

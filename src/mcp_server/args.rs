@@ -86,10 +86,10 @@ pub struct DisplayElementsArgs {
     #[schemars(description = "Search the whole page by visible text/label; each match shows its ref and path.")]
     pub find: String,
     #[serde(default)]
-    #[schemars(description = "Role filter: link, button, textbox, h2... Alone, lists all matching elements.")]
+    #[schemars(description = "Role filter: link, button, textbox, h2... Alone, lists all matching elements. role=text pages through every text block (limit/skip).")]
     pub role: String,
     #[serde(default, rename = "ref")]
-    #[schemars(description = "Inspect one ref in context: path, neighbours, and children (e.g. 'e34').")]
+    #[schemars(description = "Inspect one ref in context: path, neighbours, children (e.g. 'e34'). A text block cut with … shows a ref; ref + text=true reads it in full.")]
     pub node_ref: String,
     #[serde(default, rename = "in")]
     #[schemars(description = "Scope: 'screen', 'outline', 'map' (8/section), 'all', a ref ('e34'), or section/landmark name.")]
@@ -132,6 +132,10 @@ pub struct DisplayScreenshotArgs {
     #[serde(default)]
     #[schemars(description = "Optional max width in pixels to downscale the PNG (e.g. 640).")]
     pub max_width: Option<u32>,
+    #[serde(default)]
+    #[serde(rename = "ref")]
+    #[schemars(description = "Crop to this element's box (e.g. 'e34'); ignored when crop is set.")]
+    pub node_ref: String,
     #[serde(default)]
     #[schemars(description = "If true, also attach the PNG inline as MCP image content (useful when client has no file-read tool).")]
     pub inline_image: bool,

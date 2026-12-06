@@ -39,7 +39,7 @@ use self::reply::{Extra, Reply};
 const AMICE_INSTRUCTIONS: &str = r#"amice controls a nested Wayland desktop (amice-desk): sandboxed apps, AT-SPI inspection, browser CDP.
 
 1. Launch: display_apps(action="launch", query="calculator") starts the display and returns the window's screen tree with refs (eN). Find apps with display_apps(query="browser").
-2. Look: display_elements() returns the tree with stable refs (eN); narrow with in/find/role/ref. No elements (canvas/custom UI)? Use display_screenshot + coordinates (omit max_width for 1:1).
+2. Look: display_elements() returns the tree with stable refs (eN); narrow with in/find/role/ref; text cut with … shows eN [+K]: ref+text=true reads it whole. Low on tokens: outline first, read only named refs, screenshots last. No elements (canvas/custom UI)? Use display_screenshot + coordinates (omit max_width for 1:1).
 3. Act: display_act(steps=[{"action":"click","ref":"e34"},{"action":"set_text","ref":"e6","text":"...","submit":true}]). Replies report UI changes; a failed step stops the rest.
 4. Browsers: display_tabs(action="navigate", url="https://...") on Chromium/Brave; elsewhere key ctrl+l, type the URL, key Return.
 5. Input actions auto-acquire agent control; finish with display_session(action="release")."#;
@@ -602,6 +602,7 @@ impl AmiceServer {
             "scroll" => {
                 let dx = step.sdx().unwrap_or(0);
                 let dy = step.sdy().unwrap_or(if dx == 0 { 10 } else { 0 });
+                if let (Some(x), Some(y)) = (step.px(), step.py()) { let _ = pointer_move_with(x, y, glide, Some(sock)); }
                 pointer_scroll(dy, dx, Some(sock)).map(|()| {
                     if dx != 0 {
                         format!("scrolled dy={dy} dx={dx}")
@@ -999,12 +1000,18 @@ impl AmiceServer {
         out
     }
 
-    #[tool(description = "Save a PNG screenshot of the display (supports optional crop=[x,y,w,h], max_width downscaling, and inline_image=true).")]
+    #[tool(description = "Save a PNG screenshot of the display (supports optional crop=[x,y,w,h] or ref=eN, max_width downscaling, and inline_image=true).")]
     async fn display_screenshot(&self, Parameters(mut args): Parameters<DisplayScreenshotArgs>) -> CallToolResult {
         let extra = std::mem::take(&mut args.extra);
         let Some(sock) = active_socket() else {
             return CallToolResult::error(vec![ContentBlock::text(not_running_text("display_screenshot"))]);
         };
+        if args.crop.is_none() && let Some(r) = snapshot::parse_ref(&args.node_ref) {
+            match self.snap.lock().await.as_ref().and_then(|s| s.find_ref(r)).and_then(|n| n.bbox) {
+                Some(b) => args.crop = Some(b),
+                None => return CallToolResult::error(vec![ContentBlock::text(format!("error: e{r} has no on-screen box · scroll it into view and call display_elements first"))]),
+            }
+        }
         if let Some(Err(e)) = args.crop.map(check_crop) {
             return CallToolResult::error(vec![ContentBlock::text(e)]);
         }

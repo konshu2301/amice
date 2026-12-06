@@ -109,6 +109,10 @@ pub fn clip(s: &str, max: usize) -> String {
     out
 }
 
+/// Strict text budget: listings preview a text block at PREVIEW_CAP chars; `ref` + `text=true` reads one block up to EXPAND_CAP.
+const PREVIEW_CAP: usize = 300;
+const EXPAND_CAP: usize = 1500;
+
 pub fn short_url(url: &str) -> String {
     let s = url
         .trim()
@@ -584,7 +588,7 @@ impl Snapshot {
     fn label(&self, i: usize) -> String {
         let n = &self.nodes[i];
         if n.role == "prose" {
-            return format!("text \"{}\"", clip(&n.name, 300));
+            return format!("text \"{}\"", clip(&n.name, PREVIEW_CAP));
         }
         let mut s = if n.role == "heading" && n.level > 0 {
             format!("h{}", n.level)
@@ -601,8 +605,12 @@ impl Snapshot {
     fn tail(&self, i: usize) -> String {
         let n = &self.nodes[i];
         let mut s = String::new();
-        if n.role != "prose" {
+        let t = if n.role == "prose" { n.name.split_whitespace().collect::<Vec<_>>().join(" ").chars().count() } else { 0 };
+        if n.role != "prose" || t > PREVIEW_CAP {
             let _ = write!(s, " e{}", n.r);
+        }
+        if t > PREVIEW_CAP {
+            let _ = write!(s, " [+{}]", t - (PREVIEW_CAP - 1));
         }
         match n.vis {
             Vis::Above => s.push_str(" ↑"),
@@ -1233,7 +1241,7 @@ impl Snapshot {
 
         let what = if q.is_empty() { role_q.clone() } else { clip(text, 40) };
         if entries.is_empty() {
-            return format!("find \"{what}\" · 0 matches · try a shorter text, role=…, or in=\"outline\"");
+            return format!("find \"{what}\" · 0 matches · try a shorter text, role=…, text=true, or in=\"outline\"");
         }
         let total = entries.len();
         if skip >= total {
@@ -1270,7 +1278,7 @@ impl Snapshot {
             return format!("error: e{r} not found (page changed?) · call display_elements() to refresh refs");
         };
         let n = &self.nodes[i];
-        let mut out = format!("{}{}", self.label(i), self.tail(i));
+        let mut out = if n.role == "prose" { format!("text \"{}\" e{}", clip(&n.name, EXPAND_CAP), n.r) } else { format!("{}{}", self.label(i), self.tail(i)) };
         let (p_str, last_hop) = self.path(i);
         let _ = write!(out, "\n  in: {p_str}");
         if let Some(pos) = self.position(i) {
@@ -1758,6 +1766,16 @@ mod tests {
         let items = vec![json!({"id": 0, "role": "text", "name": "Search", "center": [50, 20], "states": ["FOCUSED"]})];
         let ns = Snapshot::from_items(&items, "shell", "", "", [1280, 720]);
         assert!(ns.render_default(40, 0).contains("text \"Search\" e0 [focused]"));
+    }
+
+    #[test]
+    fn cut_prose_shows_ref_and_hidden_size() {
+        let long = "word ".repeat(100); // 499 chars flattened
+        let v = json!({"doc":"d1","url":"https://a.test/#","title":"Doc","w":800,"h":600,"sy":0,"sh":600,"n":[[1,-1,"main","","",0,0,0,800,600,0,""],[2,0,"prose",long,"",0,0,10,400,20,0,""]]});
+        let s = Snapshot::from_page(&v, "chromium", "", true).unwrap();
+        assert!(s.render_default(40, 0).contains(&format!("e2 [+{}]", 499 - (PREVIEW_CAP - 1))));
+        let full = s.render_locate(2);
+        assert!(full.contains("word word") && !full.contains("[+"), "{full}");
     }
 
     #[test]

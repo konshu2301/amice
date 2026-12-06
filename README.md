@@ -1,4 +1,4 @@
-# amice v0.4.10
+# amice v0.5.0
 
 **A Universal, Sandbox-Preserving Agent-Desktop Runtime Environment — Single Pure-Rust Binary (`amice`) Combining the Control Plane, MCP Server, and Nested Wayland Compositor.**
 
@@ -69,7 +69,7 @@ Unlike traditional browser-only automation or fragile vision-based screenshot lo
 
 ```
 amice/
-├── VERSION                     # Single source of truth for semantic version (0.4.10)
+├── VERSION                     # Single source of truth for semantic version (0.5.0)
 ├── CHANGELOG.md                # Release notes following Keep a Changelog + SemVer
 ├── README.md                   # Complete architectural guide & documentation
 ├── Cargo.toml                  # Unified Rust binary crate (control plane, MCP server, compositor)

@@ -3,6 +3,18 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-06
+
+### Added
+- **Screenshot by Element (`src/mcp_server.rs`, `src/mcp_server/args.rs`)**: `display_screenshot` accepts `ref=eN` to crop to that element's on-screen box (ignored when `crop` is set).
+- **Expandable Text Previews (`src/snapshot.rs`)**: Listings cap a text block at 300 characters and show its ref and a `[+K]` hidden-character count; `ref` + `text=true` reads one block up to 1,500 characters.
+- **Continuous Integration (`.github/workflows/ci.yml`, `deny.toml`)**: GitHub Actions runs a locked release build, the test suite, advisory clippy and `cargo-deny` (advisories, licenses, bans, sources).
+- **Status Notice (`README.md`)**: Marked as an alpha prototype with its current limits.
+
+### Changed
+- **Prose Extraction (`src/cdp.rs`)**: `div` and `span` text now counts as prose, full prose text is kept, and unreadable iframes flag a partial read.
+- **Scroll (`src/mcp_server.rs`)**: `scroll` moves the pointer to the given `x`,`y` first.
+
 ## [0.4.10] - 2026-12-03
 
 ### Security

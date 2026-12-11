@@ -3,6 +3,12 @@
 All notable changes to `amice` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+- **Screenshot Write Hardening (`src/desk/ctl.rs`)**: Output files are created with `O_NOFOLLOW` (mode 0600), so a symlink swapped in after path validation cannot redirect the write.
+- **Keyring Unlock File (`src/display.rs`)**: `.unlock` permissions are repaired to 0600 if an older install left them wider. Note: encryption at rest still depends on the keyring directory being protected.
+
 ## [0.5.0] - 2026-12-06
 
 ### Added

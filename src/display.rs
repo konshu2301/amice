@@ -296,6 +296,10 @@ fn keyring_secret(kdir: &std::path::Path, env_pass: Option<&str>) -> Result<Stri
     }
     let path = kdir.join(".unlock");
     if let Ok(s) = fs::read_to_string(&path) {
+        // Repair permissions left too open by an older install.
+        if fs::metadata(&path).map(|m| m.permissions().mode() & 0o077 != 0).unwrap_or(false) {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
         return Ok(s.trim_end_matches(['\r', '\n']).to_string());
     }
     // Preserve compatibility with an existing login.keyring created before .unlock existed.

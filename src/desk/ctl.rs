@@ -6,7 +6,7 @@
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -511,6 +511,18 @@ fn prepare_png_rgba(
     Ok((out_w as u32, out_h as u32, scaled))
 }
 
+/// Create the screenshot file without ever following a symlink at the final path
+/// component (O_NOFOLLOW), so a path swapped after validation cannot redirect the write.
+fn create_output_nofollow(path: &std::path::Path) -> std::io::Result<File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(path)
+}
+
 pub fn write_screenshot_reply(
     pending: PendingScreenshot,
     width: i32,
@@ -524,7 +536,7 @@ pub fn write_screenshot_reply(
     let write_res = (|| -> Result<(u32, u32, usize), String> {
         if pending.raw_rgb {
             use std::io::BufWriter;
-            let file = File::create(&pending.path).map_err(|e| e.to_string())?;
+            let file = create_output_nofollow(&pending.path).map_err(|e| e.to_string())?;
             let mut w = BufWriter::new(file);
             w.write_all(&(width as u32).to_le_bytes()).map_err(|e| e.to_string())?;
             w.write_all(&(height as u32).to_le_bytes()).map_err(|e| e.to_string())?;
@@ -541,7 +553,7 @@ pub fn write_screenshot_reply(
         }
         let (out_w, out_h, png_rgba) =
             prepare_png_rgba(width, height, rgba, pending.crop, pending.max_width)?;
-        let file = File::create(&pending.path).map_err(|e| e.to_string())?;
+        let file = create_output_nofollow(&pending.path).map_err(|e| e.to_string())?;
         let mut enc = png::Encoder::new(file, out_w, out_h);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
@@ -731,6 +743,22 @@ fn letter_evdev(c: char) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screenshot_output_refuses_symlink_target() {
+        let dir = std::env::temp_dir().join(format!("amice-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let link = dir.join("shot.png");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(super::create_output_nofollow(&link).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        let plain = dir.join("ok.png");
+        assert!(super::create_output_nofollow(&plain).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]
